@@ -27,6 +27,7 @@ MID_O, MID_G = 3.0, 2.0    # coarser steps for the middle control points (measur
 MREF_SAMPLES = 9
 R_MIN = 0.02               # file units: floor of the lever arm that turns an Omega step into a displacement
 ORDER_CHUNK_SECONDS = 0.5
+MOTION_BLOCK = 1 << 22      # splats per block of the motion quantisation (memory only, same result)
 AUDIO_MIME = {"mp3": "audio/mpeg", "m4a": "audio/mp4", "aac": "audio/aac"}
 SOURCE_GROUP_KEYS = ("static", "dynamic", "flags")   # per-clip tensor groups of the source, not copied
 
@@ -94,9 +95,13 @@ def encode(src: str | Path, dst: str | Path, *, qp: float = 2.0, qa: float = 8.0
     t0 = time.time()
     source = trigs.read(src)
     n_dyn = int((~source.static).sum())
-    count = source.count - int(round(prune * n_dyn))
-    s = source.take(splat_order(source, count))
-    log.info(f"{source.count} splats, kept {count}, SH coeffs {0 if s.shN is None else s.shN.shape[1]} ({time.time() - t0:.0f} s)")
+    source_count, man = source.count, source.manifest
+    count = source_count - int(round(prune * n_dyn))
+    # the source is let go of while it is reordered, and each attribute below once it is coded: a file of
+    # 79M splats held about 38 GB twice over, and with the streams and the motion temporaries ran out of 110 GB
+    s = source.take(splat_order(source, count), consume=True)
+    del source
+    log.info(f"{source_count} splats, kept {count}, SH coeffs {0 if s.shN is None else s.shN.shape[1]} ({time.time() - t0:.0f} s)")
     n = count
     streams: list[container.Stream] = []
     arrays: dict[str, np.ndarray] = {}   # v2: the integer arrays, coded per segment at the end
@@ -104,7 +109,7 @@ def encode(src: str | Path, dst: str | Path, *, qp: float = 2.0, qa: float = 8.0
 
     def add(name: str, values: np.ndarray, delta: bool | None = None) -> None:
         if streaming:
-            arrays[name] = np.asarray(values).reshape(len(values), -1).astype(np.int64)
+            arrays[name] = np.asarray(values).reshape(len(values), -1).astype(np.int64, copy=False)
             deltas[name] = delta
             return
         st = container.encode_stream(name, values, delta=delta, level=level)
@@ -122,6 +127,7 @@ def encode(src: str | Path, dst: str | Path, *, qp: float = 2.0, qa: float = 8.0
     add("means", qmean)
     v = mmin + qmean / 65535 * (mmax - mmin)
     mean = np.sign(v) * np.expm1(np.abs(v))   # as decoded: the motion steps depend on it
+    s.means = lm = qmean = v = None
     # ---- rotation: smallest three, 8-bit, index of the largest (wxyz)
     ar = np.arange(n)
     big = np.abs(s.quats).argmax(1)
@@ -130,6 +136,7 @@ def encode(src: str | Path, dst: str | Path, *, qp: float = 2.0, qa: float = 8.0
     mask[ar, big] = False
     add("quats", np.clip(np.round((q[mask].reshape(n, 3) / np.sqrt(2) + 0.5) * 255), 0, 255))
     add("quatmode", big)
+    s.quats = q = mask = big = ar = None
     # ---- scales / sh0: 256-entry codebooks; opacity 8-bit
     cb, idx = quantize.codebook1d(s.log_scales)
     meta["scales"] = dict(codebook=cb.tolist())
@@ -138,6 +145,7 @@ def encode(src: str | Path, dst: str | Path, *, qp: float = 2.0, qa: float = 8.0
     meta["sh0"] = dict(codebook=cb.tolist())
     add("sh0", idx.reshape(n, 3))
     add("opacity", np.clip(np.round(s.opacity * 255), 0, 255))
+    s.log_scales = s.sh0 = s.opacity = idx = None
     # ---- SH degree 1-3: k-means palette, its entries through a 256-entry codebook
     if s.shN is not None:
         coeffs = s.shN.shape[1]
@@ -148,6 +156,7 @@ def encode(src: str | Path, dst: str | Path, *, qp: float = 2.0, qa: float = 8.0
         add("shlabels", labels)
         add("shpalette", cidx.reshape(k, coeffs * 3), delta=False)   # per entry: coefficient-major, then rgb
         log.info(f"  SH palette K={k} ({time.time() - t0:.0f} s)")
+        s.shN = labels = None
     # ---- timing
     dyn = ~s.static
     qmu = np.round(np.where(dyn, s.times, 0) * 2 ** tbits).astype(np.int64)
@@ -158,34 +167,41 @@ def encode(src: str | Path, dst: str | Path, *, qp: float = 2.0, qa: float = 8.0
     meta["mu"] = dict(scale=2 ** tbits)
     meta["logsigma"] = dict(min=float(lsmin), max=float(lsmax), bits=lsbits)
     life = SM * np.exp(lsmin + qls / (2 ** lsbits - 1) * (lsmax - lsmin))   # decoded sigma's visible life
-    # ---- motion, life-scaled: the Omega control points times the life are rotation angles over the life
+    # ---- motion, life-scaled: the Omega control points times the life are rotation angles over the life.
+    # Per splat, in blocks of MOTION_BLOCK splats: the temporaries take some 400 bytes a splat
     qpv = qp / 1000
-    qan = np.where(dyn[:, None], np.round(s.anchors * 1000 / qa), 0).astype(np.int64)
-    add("anchor", qan)
-    step_o = qpv / np.maximum(np.linalg.norm(mean - qan * qa / 1000, axis=1), R_MIN)
     w_o = [1.0, MID_O, 1.0]
-    q_o = [np.where(dyn[:, None], np.round(s.omega[k] * life[:, None] / (step_o[:, None] * w_o[k])), 0).astype(np.int64)
-           for k in range(3)]
-    o_life = np.stack([q_o[k] * step_o[:, None] * w_o[k] for k in range(3)])   # as decoded
-    n_life = s.nu * life[None, :, None]
-    dot = lambda a, b: (a * b).sum(1)
-    # g = nu . omega as a quartic in tau, from the product of the two quadratic Beziers
-    g = [dot(n_life[0], o_life[0]),
-         (dot(n_life[0], o_life[1]) + dot(n_life[1], o_life[0])) / 2,
-         (dot(n_life[0], o_life[2]) + 4 * dot(n_life[1], o_life[1]) + dot(n_life[2], o_life[0])) / 6,
-         (dot(n_life[1], o_life[2]) + dot(n_life[2], o_life[1])) / 2,
-         dot(n_life[2], o_life[2])]
-    # g's step: the displacement step times the smallest |omega| over the life
-    mref = np.maximum(np.stack([np.linalg.norm(bezier2(np.full(n, t), o_life), axis=1)
-                                for t in np.linspace(0, 1, MREF_SAMPLES)]).min(0), 1e-9)
     w_g = [1.0, MID_G, MID_G, MID_G, 1.0]
-    q_g = np.stack([np.where(dyn, np.round(g[j] / (mref * qpv * w_g[j])), 0) for j in range(5)], 1).astype(np.int64)
-    add("omega", np.concatenate(q_o, 1))
+    dot = lambda a, b: (a * b).sum(1)
+    qan, q_omega, q_g = np.zeros((n, 3), np.int64), np.zeros((n, 9), np.int64), np.zeros((n, 5), np.int64)
+    for b in range(0, n, MOTION_BLOCK):
+        r = slice(b, min(n, b + MOTION_BLOCK))
+        d = dyn[r]
+        qan[r] = np.where(d[:, None], np.round(s.anchors[r] * 1000 / qa), 0)
+        step_o = qpv / np.maximum(np.linalg.norm(mean[r] - qan[r] * qa / 1000, axis=1), R_MIN)
+        q_o = [np.where(d[:, None], np.round(s.omega[k, r] * life[r, None] / (step_o[:, None] * w_o[k])), 0).astype(np.int64)
+               for k in range(3)]
+        o_life = np.stack([q_o[k] * step_o[:, None] * w_o[k] for k in range(3)])   # as decoded
+        n_life = s.nu[:, r] * life[None, r, None]
+        # g = nu . omega as a quartic in tau, from the product of the two quadratic Beziers
+        g = [dot(n_life[0], o_life[0]),
+             (dot(n_life[0], o_life[1]) + dot(n_life[1], o_life[0])) / 2,
+             (dot(n_life[0], o_life[2]) + 4 * dot(n_life[1], o_life[1]) + dot(n_life[2], o_life[0])) / 6,
+             (dot(n_life[1], o_life[2]) + dot(n_life[2], o_life[1])) / 2,
+             dot(n_life[2], o_life[2])]
+        # g's step: the displacement step times the smallest |omega| over the life
+        mref = np.maximum(np.stack([np.linalg.norm(bezier2(np.full(len(d), t), o_life), axis=1)
+                                    for t in np.linspace(0, 1, MREF_SAMPLES)]).min(0), 1e-9)
+        q_omega[r] = np.concatenate(q_o, 1)
+        q_g[r] = np.stack([np.where(d, np.round(g[j] / (mref * qpv * w_g[j])), 0) for j in range(5)], 1)
+    s.anchors = s.omega = s.nu = q_o = o_life = n_life = g = mref = None
+    add("anchor", qan)
+    add("omega", q_omega)
     add("g", q_g)
+    qan = q_omega = q_g = None
     meta["motion"] = dict(qp=qp, qa=qa, sm=SM, midO=MID_O, midG=MID_G, mref_samples=MREF_SAMPLES, r_min=R_MIN)
     add("flags", s.static.astype(np.int64) | (s.clip << 1))
 
-    man = source.manifest
     manifest = dict(format="asog", version=1, count=n, timeline=man["timeline"],
                     clips=[{k: v for k, v in c.items() if k not in SOURCE_GROUP_KEYS} for c in man["clips"]],
                     source=dict(format=man["format"], version=man["version"]), **meta)
@@ -201,6 +217,6 @@ def encode(src: str | Path, dst: str | Path, *, qp: float = 2.0, qa: float = 8.0
     else:
         total = container.write(dst, manifest, streams, sound)
         stream_bytes = {st.desc["name"]: len(st.data) for st in streams}
-    stats = EncodeStats(source.count, n, total, stream_bytes, time.time() - t0)
+    stats = EncodeStats(source_count, n, total, stream_bytes, time.time() - t0)
     log.info(f"wrote {dst}: {total / 1e6:.1f} MB, {total / n:.2f} B/splat ({stats.seconds:.0f} s)")
     return stats

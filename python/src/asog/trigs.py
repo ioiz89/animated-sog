@@ -47,8 +47,9 @@ class TrigsRuntime:
     def count(self) -> int:
         return len(self.means)
 
-    def take(self, index: np.ndarray) -> TrigsRuntime:
-        """The splats at `index` (a subset and/or reordering)."""
+    def take(self, index: np.ndarray, consume: bool = False) -> TrigsRuntime:
+        """The splats at `index` (a subset and/or reordering). `consume`: let go of each of this runtime's
+        arrays once it is copied (they become None), so a large file is never held twice."""
         out = {}
         for f in fields(self):
             v = getattr(self, f.name)
@@ -58,6 +59,8 @@ class TrigsRuntime:
                 out[f.name] = v[:, index]
             else:
                 out[f.name] = v[index]
+            if consume and f.name != "manifest":
+                setattr(self, f.name, None)
         return TrigsRuntime(**out)
 
 
