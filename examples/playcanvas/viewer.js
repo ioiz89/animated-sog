@@ -29,6 +29,11 @@ app.setCanvasFillMode(pc.FILLMODE_FILL_WINDOW);
 app.setCanvasResolution(pc.RESOLUTION_AUTO);
 window.addEventListener("resize", () => app.resizeCanvas());
 app.start();
+// the engine skips splats under minPixelSize px radius or minContribution px of opacity x area (defaults 2 and 3, as
+// the WebGPU renderer applies them): with millions of small splats, and faint ones while they fade in and out, that
+// dropped the fine detail (on a held-out camera 26.2 dB against 28.4 dB without, WebGL 28.4). Off by default here.
+app.scene.gsplat.minPixelSize = params.has("minPixelSize") ? Number(params.get("minPixelSize")) : 0;
+app.scene.gsplat.minContribution = params.has("minContribution") ? Number(params.get("minContribution")) : 0;
 
 const camera = new pc.Entity("camera");
 camera.addComponent("camera", { clearColor: new pc.Color(0, 0, 0), fov: 50, nearClip: 0.01, farClip: 500 });
