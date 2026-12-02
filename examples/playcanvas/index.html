@@ -7,7 +7,7 @@
     <link rel="icon" href="data:,">
     <!--
         Animated SOG (.asog) viewer on PlayCanvas.
-        URL parameters: ?src=<url of an .asog file>  ?webgpu=0|1  ?volume=0..1
+        URL parameters: ?src=<url of an .asog file>  ?webgpu=0|1  ?volume=0..1  ?lookahead=<seconds>  ?bg=<rrggbb>|random
         Serve the repository root (e.g. npx http-server . -p 8765) and open /examples/playcanvas/.
     -->
     <script>
@@ -55,6 +55,7 @@
         <button id="play" type="button">Pause</button>
         <input id="scrub" type="range" min="0" max="1" step="0.001" value="0" aria-label="Time">
         <span id="clock">0.00 / 0.00 s</span>
+        <button id="bg" type="button" title="Random background colour">BG #000000</button>
         <button id="sound" type="button" hidden>Enable sound</button>
     </div>
     <script type="module" src="./viewer.js"></script>

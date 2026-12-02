@@ -6,6 +6,8 @@ const params = new URLSearchParams(location.search);
 const src = params.get("src") ?? "../../test-data/rubloff-6s-4k.asog";
 const useWebgpu = params.has("webgpu") ? params.get("webgpu") !== "0" : !!navigator.gpu;
 const soundVolume = params.has("volume") ? Number(params.get("volume")) : 1;
+// v2 streaming: load the segments that start within this many seconds (player default 4)
+const lookahead = params.has("lookahead") ? Number(params.get("lookahead")) : undefined;
 // start view (optional): target=x,y,z and cam=x,y,z in the clip's own coordinates (cam sets distance and angles),
 // zoom=<factor on the framed distance>, yaw=<deg>, pitch=<deg>, spin=0 stops the idle auto-rotate
 const vec3Param = (name) => params.get(name)?.split(",").map(Number);
@@ -32,6 +34,18 @@ const camera = new pc.Entity("camera");
 camera.addComponent("camera", { clearColor: new pc.Color(0, 0, 0), fov: 50, nearClip: 0.01, farClip: 500 });
 camera.addComponent("audiolistener");
 app.root.addChild(camera);
+
+// ---------------------------------------------------------------- background: bg=<rrggbb> or bg=random, the button picks a random one
+const bgButton = $("bg");
+function setBackground(hex) {
+    const v = parseInt(hex, 16);
+    camera.camera.clearColor = new pc.Color((v >> 16 & 255) / 255, (v >> 8 & 255) / 255, (v & 255) / 255);
+    bgButton.textContent = `BG #${hex}`;
+}
+const randomHex = () => Math.floor(Math.random() * 0x1000000).toString(16).padStart(6, "0");
+const bgParam = params.get("bg")?.replace(/^#/, "");
+setBackground(bgParam === "random" ? randomHex() : /^[0-9a-f]{6}$/i.test(bgParam ?? "") ? bgParam : "000000");
+bgButton.addEventListener("click", () => setBackground(randomHex()));
 
 // ---------------------------------------------------------------- clock: play / pause / scrub
 const clock = {
@@ -147,6 +161,7 @@ try {
     const player = await AsogPlayer.load(app, src, app.root, {
         getTime: () => clock.now(),
         volume: 0, // muted until "Enable sound"
+        ...(lookahead > 0 ? { lookahead } : {}),
         onProgress: (p) => {
             loaderPct.textContent = `${Math.round(p * 100)} %`;
             loaderFill.style.width = `${p * 100}%`;
