@@ -116,6 +116,38 @@ export class BufferReader {
 }
 
 /**
+ * Reads one byte range of a file that is in memory (a v2 segment kept in a cache): file positions
+ * [start, start + bytes.length). Returns copies, so the decoder may free what it reads.
+ * @implements {ByteReader}
+ */
+export class SliceReader {
+    /**
+     * @param {Uint8Array} bytes
+     * @param {number} start - file position of bytes[0]
+     */
+    constructor(bytes, start) {
+        this._bytes = bytes;
+        this._start = start;
+        this.position = start;
+        this.ranges = true;
+    }
+
+    /**
+     * @param {number} offset
+     * @param {number} length
+     * @returns {Promise<Uint8Array>}
+     */
+    async read(offset, length) {
+        const at = offset - this._start;
+        if (at < 0 || at + length > this._bytes.length) throw new Error("asog: read outside the cached range");
+        this.position = offset + length;
+        return this._bytes.slice(at, at + length);
+    }
+
+    cancel() {}
+}
+
+/**
  * Opens a reader on a URL, a fetch Response, a Blob, a ReadableStream or bytes in memory.
  *
  * A URL is fetched with `Range: bytes=0-` (a CORS-safelisted header, so no preflight), which tells

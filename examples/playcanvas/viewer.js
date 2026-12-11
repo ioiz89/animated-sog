@@ -8,6 +8,9 @@ const useWebgpu = params.has("webgpu") ? params.get("webgpu") !== "0" : !!naviga
 const soundVolume = params.has("volume") ? Number(params.get("volume")) : 1;
 // v2 streaming: load the segments that start within this many seconds (player default 4)
 const lookahead = params.has("lookahead") ? Number(params.get("lookahead")) : undefined;
+// upgrade=<url>: a v2 file of the same clip with more splats, fetched in the background, kept in the browser and
+// swapped in segment by segment (AsogPlayer option upgrade); the clip starts at src's quality
+const upgrade = params.get("upgrade") ?? undefined;
 // start view (optional): target=x,y,z and cam=x,y,z in the clip's own coordinates (cam sets distance and angles),
 // zoom=<factor on the framed distance>, yaw=<deg>, pitch=<deg>, spin=0 stops the idle auto-rotate
 const vec3Param = (name) => params.get(name)?.split(",").map(Number);
@@ -152,6 +155,13 @@ function showInfo() {
                 + `${r.loading.length ? ` · loading ${r.loading.join(", ")}` : ""}${p.buffering ? " · buffering" : ""}`
                 + `${p.streamError ? ` · ${p.streamError.message}` : ""}`);
         }
+        const u = p.upgrade;
+        if (u) {
+            lines.push(`full quality: ${u.stored}/${u.segments} segments stored (${(u.bytesStored / 1e9).toFixed(2)} / ${(u.bytesTotal / 1e9).toFixed(2)} GB)`
+                + `${u.fetching ? " · fetching" : ""}${u.full ? " · browser storage full" : ""} · on screen ${u.shownUpgraded}/${u.shown} full`);
+        } else if (upgrade && p.upgradeError) {
+            lines.push(`full quality unavailable: ${p.upgradeError.message}`);
+        }
     }
     info.textContent = lines.join("\n");
 }
@@ -182,6 +192,7 @@ try {
         getTime: clipTime,
         volume: 0, // muted until "Enable sound"
         ...(lookahead > 0 ? { lookahead } : {}),
+        ...(upgrade ? { upgrade } : {}),
         onProgress: (p) => {
             loaderPct.textContent = `${Math.round(p * 100)} %`;
             loaderFill.style.width = `${p * 100}%`;

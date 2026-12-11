@@ -19,12 +19,19 @@
  * on the CPU from resource.centers, which a worker re-evaluates for the current time (core
  * sortWorkerSource) and swaps in (centersVersion); segments without moving splats keep their centres.
  *
+ * Upgrade (v2, option `upgrade`): a second v2 file of the same clip with more splats (the same segments, e.g. the
+ * uncapped encode of a capped file) is fetched segment by segment in the background, while the stream has what it
+ * needs, and kept in the browser (IndexedDB, core/store.js) across loops and visits. A segment whose upgrade is
+ * stored loads from it; one already shown is rebuilt from it and swapped in within one frame. So the clip starts at
+ * the light file's quality and reaches the full one once everything has been fetched.
+ *
  * The clip is shown y up: the player's entity is rotated 180° about z (TRiGS files are y down).
  */
 import * as pc from "playcanvas";
 import { decodeAsog, decodeSegment, decodeShared, openAsog } from "../core/decode.js";
-import { openRange, openReader } from "../core/reader.js";
+import { openRange, openReader, SliceReader } from "../core/reader.js";
 import { isWholeTimeline, timeUntilSegment } from "../core/segments.js";
+import { openSegmentStore } from "../core/store.js";
 import { centerBounds } from "../core/splats.js";
 import { sortWorkerSource } from "../core/worker.js";
 import { ASOG_CHUNK_GLSL, ASOG_CHUNK_WGSL } from "./chunks.js";
@@ -39,6 +46,7 @@ const AUDIO_MAX_DRIFT = 0.06;          // seconds the sound may drift from the c
 const CENTERS_COPY_RATE = 240e6;
 const IDLE_MS = 50;     // v2: how often the loader looks again when there is nothing to load
 const RETRY_MS = 2000;  // v2: wait before loading a segment again whose load failed
+const UPGRADE_WAIT_MS = 200; // upgrade: how often the fetcher looks again while the stream needs the network
 
 const PIXEL_FORMATS = {
     rgba8: pc.PIXELFORMAT_RGBA8,
@@ -64,6 +72,8 @@ const PIXEL_FORMATS = {
  * @property {string} [name] - asset name (default "asog")
  * @property {number} [lookahead] - v2: load the segments that start within this many seconds (default 4)
  * @property {number} [preroll] - v2: add a segment to the scene this many seconds before it starts (default 0.5)
+ * @property {string | URL} [upgrade] - v2: URL of a v2 file of the same clip with more splats and the same segments
+ *   (times and clips); fetched in the background, stored in the browser and swapped in segment by segment
  */
 
 /**
@@ -84,6 +94,9 @@ const PIXEL_FORMATS = {
  * @property {boolean} sortBusy
  * @property {number} sortTime - the time of the centres last asked of the worker
  * @property {ArrayBuffer | null} spare - the centres buffer the worker gives back between jobs
+ * @property {boolean} hq - built from the upgrade file
+ * @property {Part | null} replacement - upgrade: the same segment from the upgrade file, being built to replace it
+ * @property {boolean} sorted - WebGL: the worker has given its centres for a time at least once
  */
 
 export class AsogPlayer {
@@ -171,6 +184,10 @@ export class AsogPlayer {
         this._firstFrame = null;  // v2: { resolve, reject } until the segments of the current time are ready
         this._onPartProgress = (part, progress) => {}; // v2: load progress of the first frame's segments
         this._onPartDone = (part) => {};
+        /** @type {{ file: any, manifest: any, source: string, shTex: pc.Texture, clipTex: pc.Texture, store: import("../core/store.js").SegmentStore, prefix: string, stored: Set<number>, retryAt: number[], reader: any, full: boolean } | null} */
+        this._hq = null;
+        /** @type {Error | null} upgrade: why it stopped or the last failed fetch (playing goes on) */
+        this.upgradeError = null;
     }
 
     /**
@@ -259,6 +276,9 @@ export class AsogPlayer {
             progress(0);
         };
 
+        const upgrade = this.options.upgrade && this.ranges ? this._openUpgrade().catch((e) => {
+            this.upgradeError = e;
+        }) : null;
         const shared = await decodeShared(file, {
             signal,
             audio: this.options.audio && !!this.app.systems.sound,
@@ -273,6 +293,7 @@ export class AsogPlayer {
         if (this.ranges) file.reader.cancel(); // the segments come by Range requests
         await this._upload(this._clipTex, shared.clips);
         this.stats = { ...shared.stats, loadMs: 0, firstFrameBytes: firstBytes, segmentLoads: 0 };
+        await upgrade; // segments stored on an earlier visit can then show from the first frame
 
         await new Promise((resolve, reject) => {
             this._firstFrame = { resolve, reject };
@@ -283,6 +304,10 @@ export class AsogPlayer {
         this._held = this._lastWall - this._holdAt; // play on from where the load started
         this._holdAt = null;
         this.stats.loadMs = performance.now() - t0;
+        if (this._hq) {
+            this._fetchUpgrades().catch((e) => this._destroyed || (this.upgradeError = e));
+            this._swapUpgrades().catch((e) => this._destroyed || (this.upgradeError = e));
+        }
         // frame what moves (the subject), not the shared background, as v1's bounds of all splats mostly do
         const shown = this._parts.filter((p) => p.state === "ready" && p.bounds && timeUntilSegment(p.seg, this._clock(), this.duration) === 0);
         const moving = shown.filter((p) => !isWholeTimeline(p.seg, this.duration));
@@ -371,6 +396,19 @@ export class AsogPlayer {
     }
 
     async _loadSegment(part) {
+        if (this._hq?.stored.has(part.index)) {
+            try {
+                await this._loadStored(part);
+                return;
+            } catch (e) {
+                this._discardBuild(part);
+                if (this._destroyed) throw e;
+                this._hq.stored.delete(part.index); // unreadable: fetched again, and the light one plays meanwhile
+                this.upgradeError = e;
+            }
+        }
+        part.seg = this.manifest.segments[part.index];
+        part.hq = false;
         part.state = "loading";
         const start = this._start(part);
         let reader;
@@ -417,6 +455,181 @@ export class AsogPlayer {
         return {
             index, seg, state: "idle", retryAt: 0, entity: null, asset: null, sog: null, textures: [], reader: null,
             bounds: null, moving: false, sortId: 0, sortBusy: false, sortTime: NaN, spare: null,
+            hq: false, replacement: null, sorted: false,
+        };
+    }
+
+    // ---------------------------------------------------------------- upgrade (v2)
+
+    // opens the upgrade file and the store, reads its shared tables and which of its segments are stored
+    async _openUpgrade() {
+        const source = new URL(this.options.upgrade, typeof location !== "undefined" ? location.href : undefined).href;
+        const [file, store] = await Promise.all([openAsog(source, { fetchOptions: { signal: this._abort.signal } }), openSegmentStore()]);
+        try {
+            const m = file.manifest, own = this.manifest;
+            if (m.version !== 2 || !file.reader.ranges) throw new Error("asog: the upgrade must be a v2 file served with byte ranges");
+            if (!store) throw new Error("asog: no browser storage (IndexedDB) for the upgrade");
+            const same = m.segments.length === own.segments.length && Math.abs(m.timeline.durationSeconds - this.duration) < 1e-6
+                && m.segments.every((s, k) => s.timeStart === own.segments[k].timeStart && s.timeEnd === own.segments[k].timeEnd
+                    && JSON.stringify(s.clips) === JSON.stringify(own.segments[k].clips));
+            if (!same) throw new Error("asog: the upgrade file has other segments than this one");
+            let shTex = null;
+            const shared = await decodeShared(file, {
+                signal: this._abort.signal,
+                audio: false,
+                onArray: async (name, array, { width, height, format }) => {
+                    shTex = this._makeTexture(`${name}-upgrade`, width, height, PIXEL_FORMATS[format]);
+                    this._textures.push(shTex);
+                    await this._upload(shTex, array);
+                },
+            });
+            file.reader.cancel();
+            const clipTex = this._makeTexture("asogClips-upgrade", 2, m.clips.length, pc.PIXELFORMAT_RGBA32F);
+            this._textures.push(clipTex);
+            await this._upload(clipTex, shared.clips);
+            // one entry per segment, keyed by the file's URL and identity (a re-encoded file stores anew)
+            const prefix = `${source}|${m.count}|${m.segments.reduce((sum, s) => sum + s.byteLength, 0)}|`;
+            const stored = new Set((await store.keys(prefix)).map((key) => Number(key.slice(prefix.length))));
+            if (this._destroyed) throw new Error("AsogPlayer destroyed while loading");
+            this._hq = { file, manifest: m, source, shTex, clipTex, store, prefix, stored, retryAt: m.segments.map(() => 0), reader: null, full: false };
+        } catch (e) {
+            file.reader.cancel();
+            store?.close();
+            throw e;
+        }
+    }
+
+    // builds a part from its stored upgrade segment
+    async _loadStored(part) {
+        const hq = this._hq;
+        const seg = hq.manifest.segments[part.index];
+        part.state = "loading";
+        const bytes = await hq.store.get(hq.prefix + part.index);
+        if (!bytes || bytes.length !== seg.byteLength) throw new Error(`asog: stored upgrade segment ${part.index} is missing`);
+        part.seg = seg;
+        part.hq = true;
+        if (seg.count > 0) {
+            const reader = new SliceReader(bytes, hq.file.header.payloadOffset + seg.byteOffset);
+            const data = await this._buildPart(part, (options) => decodeSegment(hq.file, part.index, { ...options, reader }), hq.shTex, hq);
+            this.stats.decodeMs += data.stats.decodeMs;
+            this.stats.halfOverflow += data.stats.halfOverflow;
+        }
+        part.state = "ready";
+    }
+
+    // fetches the upgrade segments one at a time while the stream has what it needs: the soonest one that can still
+    // arrive before it plays (from the measured rate), else the soonest; stores each
+    async _fetchUpgrades() {
+        const hq = this._hq;
+        const segs = hq.manifest.segments;
+        let rate = 0; // bytes a second of the last fetch
+        while (!this._destroyed && !hq.full) {
+            const t = this._clock();
+            const now = performance.now();
+            const streamBusy = this.buffering || this._parts.some((p) => p.state !== "ready" && !hq.stored.has(p.index) && this._wanted(p, t));
+            const todo = segs.map((s, k) => k).filter((k) => !hq.stored.has(k) && now >= hq.retryAt[k]);
+            if (streamBusy || !todo.length) {
+                if (!todo.length && hq.stored.size === segs.length) return;
+                await new Promise((resolve) => setTimeout(resolve, UPGRADE_WAIT_MS));
+                continue;
+            }
+            const until = (k) => timeUntilSegment(segs[k], t, this.duration);
+            todo.sort((a, b) => until(a) - until(b));
+            const k = todo.find((j) => !rate || until(j) >= segs[j].byteLength / rate * 1.3 + 1) ?? todo[todo.length - 1];
+            const seg = segs[k];
+            const start = hq.file.header.payloadOffset + seg.byteOffset;
+            const t0 = performance.now();
+            let bytes;
+            try {
+                hq.reader = await openRange(hq.source, start, seg.byteLength, { fetchOptions: { signal: this._abort.signal } });
+                bytes = await hq.reader.read(start, seg.byteLength);
+            } catch (e) {
+                if (this._destroyed) return;
+                hq.retryAt[k] = performance.now() + RETRY_MS; // also a fetch cancelled for the stream (_update)
+                continue;
+            } finally {
+                hq.reader?.cancel();
+                hq.reader = null;
+            }
+            rate = seg.byteLength / Math.max(0.05, (performance.now() - t0) / 1000);
+            try {
+                await hq.store.put(hq.prefix + k, bytes);
+            } catch (e) {
+                hq.full = true; // the browser refuses more (quota): what is stored keeps being used
+                this.upgradeError = e;
+                return;
+            }
+            hq.stored.add(k);
+        }
+    }
+
+    // rebuilds the parts in memory whose upgrade is stored; _update swaps each in when it is ready
+    async _swapUpgrades() {
+        const hq = this._hq;
+        while (!this._destroyed) {
+            const t = this._clock();
+            const part = this._parts.find((p) => p.state === "ready" && !p.hq && !p.replacement && hq.stored.has(p.index) && this._wanted(p, t));
+            if (!part) {
+                if (hq.stored.size === hq.manifest.segments.length && !this._parts.some((p) => p.state === "ready" && !p.hq)) {
+                    // all stored and none light left in memory: the loader builds every later one from the store
+                    if (this._parts.every((p) => p.state !== "loading" || p.hq)) return;
+                }
+                await new Promise((resolve) => setTimeout(resolve, UPGRADE_WAIT_MS));
+                continue;
+            }
+            const next = this._newPart(part.index, part.seg);
+            part.replacement = next;
+            try {
+                await this._loadStored(next);
+            } catch (e) {
+                this._discardBuild(next);
+                if (part.replacement === next) part.replacement = null;
+                if (this._destroyed) return;
+                hq.stored.delete(part.index);
+                this.upgradeError = e;
+                continue;
+            }
+            if (part.replacement !== next || part.state !== "ready" || this._parts[part.index] !== part) {
+                // the light part was freed meanwhile (played, or a seek): the loader takes the stored one next time
+                if (part.replacement === next) part.replacement = null;
+                this._release(next);
+                continue;
+            }
+            if (next.moving && this._worker) {
+                // WebGL: centres for the current time before it is shown
+                next.sortBusy = true;
+                next.sortTime = this.time;
+                const out = next.spare;
+                next.spare = null;
+                this._worker.postMessage({ id: next.sortId, time: this.time, out }, [out]);
+            }
+            while (!this._destroyed && part.replacement === next) {
+                if (part.state !== "ready") {
+                    part.replacement = null; // freed before the swap
+                    this._release(next);
+                    break;
+                }
+                await new Promise((resolve) => setTimeout(resolve, IDLE_MS));
+            }
+        }
+    }
+
+    /** upgrade (v2): progress of the background fetch, or null without an upgrade */
+    get upgrade() {
+        const hq = this._hq;
+        if (!hq) return null;
+        const segs = hq.manifest.segments;
+        const ready = this._parts.filter((p) => p.state === "ready" && p.entity?.enabled);
+        return {
+            segments: segs.length,
+            stored: hq.stored.size,
+            bytesStored: [...hq.stored].reduce((sum, k) => sum + segs[k].byteLength, 0),
+            bytesTotal: segs.reduce((sum, s) => sum + s.byteLength, 0),
+            fetching: !!hq.reader,
+            full: hq.full,
+            /** of the segments in the scene now, how many are upgraded */
+            shownUpgraded: ready.filter((p) => p.hq).length,
+            shown: ready.length,
         };
     }
 
@@ -426,10 +639,11 @@ export class AsogPlayer {
      * @param {Part} part
      * @param {(options: import("../core/decode.js").AsogDecodeOptions) => Promise<import("../core/decode.js").AsogData>} decode
      * @param {pc.Texture | null} [shTex] - the shared SH palette (v2)
+     * @param {{ manifest: any, clipTex: pc.Texture }} [from] - the file it comes from (the upgrade file's tables)
      */
-    async _buildPart(part, decode, shTex = null) {
+    async _buildPart(part, decode, shTex = null, from = { manifest: this.manifest, clipTex: this._clipTex }) {
         const device = this.app.graphicsDevice;
-        const manifest = this.manifest;
+        const manifest = from.manifest;
         const n = part.seg.count;
         // only WebGL's CPU sorter needs the centres and the motion on the CPU (in the worker)
         const cpuSort = !device.isWebGPU;
@@ -480,7 +694,7 @@ export class AsogPlayer {
         gs.setWorkBufferModifier({ glsl: ASOG_CHUNK_GLSL, wgsl: ASOG_CHUNK_WGSL });
         gs.setParameter("uAsogA", motion.motionA);
         gs.setParameter("uAsogB", motion.motionB);
-        gs.setParameter("uAsogClips", this._clipTex);
+        gs.setParameter("uAsogClips", from.clipTex);
         gs.workBufferUpdate = pc.WORKBUFFER_UPDATE_ALWAYS;
         this.entity.addChild(entity);
         part.entity = entity;
@@ -524,7 +738,7 @@ export class AsogPlayer {
         const { entity, asset, textures, sortId } = part;
         Object.assign(part, {
             state: "idle", entity: null, asset: null, textures: [], bounds: null, moving: false,
-            sortId: 0, sortBusy: false, sortTime: NaN, spare: null,
+            sortId: 0, sortBusy: false, sortTime: NaN, spare: null, sorted: false,
         });
         if (sortId) {
             this._sortParts.delete(sortId);
@@ -538,7 +752,8 @@ export class AsogPlayer {
         entity?.destroy();
         if (asset) {
             const data = asset.resource?.gsplatData;
-            if (data && data.sh_centroids === this._shTex) data.sh_centroids = null; // shared: freed with the player
+            // shared: freed with the player
+            if (data && (data.sh_centroids === this._shTex || data.sh_centroids === this._hq?.shTex)) data.sh_centroids = null;
             asset.unload();
             this.app.assets.remove(asset);
         }
@@ -686,6 +901,7 @@ export class AsogPlayer {
             this.time = this._clock();
         }
         this._modelInv.copy(this.entity.getWorldTransform()).invert();
+        if (this._hq) this._swapReady();
         const now = performance.now();
         const sortDue = this._worker && now >= this._nextSortAt;
         let sortBytes = 0;
@@ -717,6 +933,20 @@ export class AsogPlayer {
         if (this._audioSlot) this._syncAudio();
     }
 
+    // upgrade: replaces each part whose upgraded build is ready (WebGL: with centres for a time), within this frame;
+    // a background fetch gives way to a stream that is buffering
+    _swapReady() {
+        for (let k = 0; k < this._parts.length; k++) {
+            const old = this._parts[k], next = old.replacement;
+            if (!next || old.state !== "ready" || next.state !== "ready" || (next.moving && this._worker && !next.sorted)) continue;
+            old.replacement = null;
+            this._parts[k] = next;
+            if (old.entity && next.entity) next.entity.enabled = old.entity.enabled;
+            this._release(old);
+        }
+        if (this.buffering) this._hq.reader?.cancel();
+    }
+
     // Is a CPU sorter drawing this part, and has none of those that do more than one sort job? (engine internals: the
     // unified renderer's sorter for each camera and layer)
     _cpuSorterIdle(part) {
@@ -737,6 +967,7 @@ export class AsogPlayer {
         const part = this._sortParts.get(id);
         if (!part) return; // released meanwhile
         part.sortBusy = false;
+        part.sorted = true;
         part.spare = out;
         const res = part.asset?.resource;
         if (!res) return;
@@ -755,9 +986,11 @@ export class AsogPlayer {
         this._worker = null;
         this._seq?.cancel();
         this._file?.reader.cancel();
+        this._hq?.reader?.cancel();
+        this._hq?.store.close();
         this._audioSlot = null;
         const { entity, _audioAsset: audioAsset } = this;
-        const parts = this._parts.map((p) => {
+        const parts = this._parts.flatMap((p) => (p.replacement ? [p, p.replacement] : [p])).map((p) => {
             p.reader?.cancel();
             p.sog?.destroy(); // SOG textures made before the resource was
             const owned = [p.entity, p.asset, p.textures];
