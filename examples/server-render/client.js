@@ -7,10 +7,13 @@ const renderScale = Number(params.get("scale") ?? 1);
 const quality = Number(params.get("quality") ?? 90);
 const spin = params.get("spin") === "1";
 const MAX_IN_FLIGHT = Number(params.get("inflight") ?? 2);
+// audio=<url of a sound file>&audioOffset=<seconds into it at clip time 0>: a soundtrack in sync with the frames shown
+const audioSrc = params.get("audio");
+const audioOffset = Number(params.get("audioOffset") ?? 0);
 
 const $ = (id) => document.getElementById(id);
 const canvas = $("canvas"), ctx = canvas.getContext("2d"), info = $("info"), status = $("status");
-const playButton = $("play"), scrub = $("scrub"), clockLabel = $("clock"), bgButton = $("bg");
+const playButton = $("play"), scrub = $("scrub"), clockLabel = $("clock"), bgButton = $("bg"), soundButton = $("sound");
 
 // ---------------------------------------------------------------- clock
 const clock = {
@@ -21,6 +24,44 @@ const clock = {
 };
 playButton.addEventListener("click", () => { clock.toggle(); playButton.textContent = clock.playing ? "Pause" : "Play"; dirty = true; });
 scrub.addEventListener("input", () => { clock.seek(Number(scrub.value)); dirty = true; });
+
+// ---------------------------------------------------------------- soundtrack
+// A frame shows the time it was asked for, a round trip later: the sound follows the clock minus that delay (smoothed
+// over the frames), seeks when it drifts more than MAX_DRIFT and pauses with the clock. What is heard left the audio
+// graph the output latency ago (an AudioContext made on the click reports it), so the sound is that much ahead.
+// Browsers play sound only after a click: "Enable sound".
+const MAX_DRIFT = 0.06;
+const audio = audioSrc ? new Audio(audioSrc) : null;
+let soundOn = false, frameDelay = 0, lastAudioTarget = 0, latencyContext = null;
+const sent = [];   // send times of the requests in flight, oldest first
+if (audio) {
+    audio.preload = "auto";
+    soundButton.hidden = false;
+    soundButton.addEventListener("click", () => {
+        soundOn = !soundOn;
+        soundButton.textContent = soundOn ? "Mute" : "Enable sound";
+        if (soundOn && !latencyContext && typeof AudioContext !== "undefined") latencyContext = new AudioContext();
+        if (!soundOn) audio.pause();
+    });
+}
+function syncAudio() {
+    if (!audio || !soundOn) return;
+    if (!clock.playing) {
+        if (!audio.paused) audio.pause();
+        return;
+    }
+    const d = clock.duration;
+    const latency = latencyContext ? (latencyContext.baseLatency || 0) + (latencyContext.outputLatency || 0) : 0;
+    const target = ((clock.now() - frameDelay + latency) % d + d) % d + audioOffset;
+    const wrapped = target < lastAudioTarget - 0.5; // the clip looped: start the sound over
+    lastAudioTarget = target;
+    if (audio.paused) {
+        audio.currentTime = target;
+        audio.play().catch(() => {});
+        return;
+    }
+    if (wrapped || Math.abs(audio.currentTime - target) > MAX_DRIFT) audio.currentTime = target;
+}
 
 // ---------------------------------------------------------------- background
 let bg = [0, 0, 0];
@@ -80,6 +121,7 @@ function request() {
     if (!dirty && !clock.playing) return;
     dirty = false;
     inFlight++;
+    sent.push(performance.now());
     const t = clock.now();
     ws.send(JSON.stringify({ t, w: canvas.width, h: canvas.height, ...camera(), bg, quality }));
 }
@@ -89,6 +131,7 @@ function tick() {
     const t = clock.now();
     scrub.value = String(t);
     clockLabel.textContent = `${t.toFixed(2)} / ${clock.duration.toFixed(2)} s`;
+    syncAudio();
     requestAnimationFrame(tick);
 }
 
@@ -113,6 +156,8 @@ function connect() {
             dirty = true;
         } else if (m.type === "frame") {
             inFlight = Math.max(0, inFlight - 1);
+            const at = sent.shift();
+            if (at !== undefined) frameDelay += ((performance.now() - at) / 1000 - frameDelay) * 0.1;
             last = m;
             frames++;
             const now = performance.now();
@@ -121,17 +166,20 @@ function connect() {
                 + `render ${m.ms} ms · ${m.splats.toLocaleString("en")} drawn`;
         } else if (m.type === "error") {
             inFlight = Math.max(0, inFlight - 1);
+            sent.shift();
             console.error("server:", m.message);
         }
     };
     ws.onclose = () => {
         inFlight = 0;
+        sent.length = 0;
         status.hidden = false;
         status.textContent = "Disconnected - retrying…";
         setTimeout(connect, 2000);
     };
 }
 
+window.serverViewer = { clock, audio, get frameDelay() { return frameDelay; }, get latencyContext() { return latencyContext; } };
 setBackground(bgParam === "random" ? randomHex() : /^[0-9a-f]{6}$/i.test(bgParam ?? "") ? bgParam : "000000");
 connect();
 tick();
