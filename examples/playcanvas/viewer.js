@@ -65,6 +65,21 @@ const clock = {
         this.start = performance.now() / 1000;
     },
 };
+let range = null; // the clips' active range, once the file is open
+const clipTime = () => range ? range.start + (((clock.now() % range.length) + range.length) % range.length) : clock.now();
+
+// the part of the timeline the clips are active in (format.md 5): a file cut from a longer take (e.g. frames 500-620 of
+// it) is empty before that, so the clock plays and loops only this range. The whole timeline for most files.
+function activeRange(players) {
+    let start = Infinity, end = -Infinity;
+    for (const p of players) {
+        for (const clip of p.manifest.clips) {
+            start = Math.min(start, Math.max(0, clip.global?.activeTimeStart ?? 0));
+            end = Math.max(end, Math.min(p.duration, clip.global?.activeTimeEnd ?? p.duration));
+        }
+    }
+    return end > start ? { start, length: end - start } : { start: 0, length: Math.max(...players.map((p) => p.duration)) };
+}
 
 // ---------------------------------------------------------------- orbit camera
 const orbit = { yaw: 0, pitch: -5, distance: 3, target: new pc.Vec3(0, 1, 0), idleSince: 0 };
@@ -118,7 +133,7 @@ playButton.addEventListener("click", () => {
 });
 scrub.addEventListener("pointerdown", () => (scrubbing = true));
 scrub.addEventListener("pointerup", () => (scrubbing = false));
-scrub.addEventListener("input", () => clock.set(Number(scrub.value)));
+scrub.addEventListener("input", () => clock.set(Number(scrub.value) - (range?.start ?? 0)));
 
 let fps = 0, frames = 0, fpsStart = performance.now();
 const viewer = { app, device: device.isWebGPU ? "WebGPU" : "WebGL 2", clock, orbit, player: null, fps: 0, longTasks: window.asogLongTasks };
@@ -154,7 +169,7 @@ app.on("update", (dt) => {
     const p = viewer.player;
     if (p?.stats) {
         if (!scrubbing) scrub.value = String(p.time);
-        clockLabel.textContent = `${fmt(p.time)} / ${fmt(p.duration)} s`;
+        clockLabel.textContent = `${fmt(p.time)} / ${fmt(range.start + range.length)} s`;
     }
 });
 
@@ -164,7 +179,7 @@ $("loader-name").textContent = `${decodeURIComponent(src.split("/").pop())} · $
 loader.hidden = false; // hidden in the page, so a cached older script or an early failure leaves no stuck loader
 try {
     const player = await AsogPlayer.load(app, src, app.root, {
-        getTime: () => clock.now(),
+        getTime: clipTime,
         volume: 0, // muted until "Enable sound"
         ...(lookahead > 0 ? { lookahead } : {}),
         onProgress: (p) => {
@@ -173,13 +188,17 @@ try {
         },
     });
     viewer.player = player;
-    scrub.max = String(player.duration);
+    range = activeRange([player]);
+    clock.set(0);
+    scrub.min = String(range.start);
+    scrub.max = String(range.start + range.length);
     // frame the clip: its robust bounds, in world space (the player turns it y up)
     const { min, max } = player.bounds;
     const centre = new pc.Vec3((min[0] + max[0]) / 2, (min[1] + max[1]) / 2, (min[2] + max[2]) / 2);
     player.entity.getWorldTransform().transformPoint(centre, orbit.target);
     const size = Math.max(max[0] - min[0], max[1] - min[1], max[2] - min[2]);
-    orbit.distance = size / (2 * Math.tan(25 * Math.PI / 180)) * 1.25;
+    // from in front of what is nearest the camera: two dancers can stand a metre apart in depth
+    orbit.distance = size / (2 * Math.tan(25 * Math.PI / 180)) * 1.25 + Math.max(max[0] - min[0], max[2] - min[2]) / 2;
     const toWorld = (v) => player.entity.getWorldTransform().transformPoint(new pc.Vec3(...v), new pc.Vec3());
     const target = vec3Param("target"), cam = vec3Param("cam");
     if (target) orbit.target.copy(toWorld(target));

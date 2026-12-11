@@ -9,6 +9,9 @@
         Two .asog clips side by side on one camera and one clock: the left of the line shows clip A, the right clip B.
         Move the mouse to move the line (touch: drag it), drag to turn, wheel or pinch to zoom; zooming in moves the
         camera onto the face. URL parameters: ?a=<url> ?b=<url> ?la=<label A> ?lb=<label B> ?speed=1|0.5|0.25 ?webgpu=0|1 ?volume=0..1
+        ?list=<json [{label, src, note}]> (menus to pick A and B) ?bg=<rrggbb>|random ?yaw=<deg> ?pitch=<deg>
+        ?minPixelSize= ?minContribution= (engine culling of small splats, off by default).
+        Keys: 1 = A only, 2 = B only, 3 = split, space = flip A <-> B at the same moment.
     -->
     <script type="importmap">
         {
@@ -32,6 +35,10 @@
         .label span { color: #ccc; }
         #label-a { left: 16px; }
         #label-b { right: 16px; text-align: right; }
+        .pick { position: fixed; top: 76px; max-width: 45vw; background: rgba(0, 0, 0, 0.55); color: #eee;
+                border: 1px solid rgba(255, 255, 255, 0.25); border-radius: 4px; padding: 4px 6px; font: inherit; }
+        #pick-a { left: 16px; }
+        #pick-b { right: 16px; }
         #bar { position: fixed; left: 0; right: 0; bottom: 0; display: flex; gap: 10px; align-items: center; padding: 10px 12px;
                background: linear-gradient(transparent, rgba(0, 0, 0, 0.7)); }
         #bar button { background: rgba(255, 255, 255, 0.12); color: #eee; border: 1px solid rgba(255, 255, 255, 0.25);
@@ -67,14 +74,18 @@
     <div id="line"></div>
     <div class="label" id="label-a"><b>A</b><span></span></div>
     <div class="label" id="label-b"><b>B</b><span></span></div>
-    <div id="hint"><span class="mouse">Move the mouse to compare · drag to turn · wheel to zoom into the face</span><span class="touch">Drag the line · drag to turn · pinch to zoom</span></div>
+    <select class="pick" id="pick-a" hidden aria-label="Clip A"></select>
+    <select class="pick" id="pick-b" hidden aria-label="Clip B"></select>
+    <div id="hint"><span class="mouse">Move the mouse to compare · drag to turn · wheel to zoom into the face</span><span class="touch">Drag the line · drag to turn · pinch to zoom</span><span class="mouse"> · 1 / 2 / 3 or space: A, B, split</span></div>
     <div id="error" hidden></div>
     <div id="loader" hidden><div id="loader-pct">0 %</div><div id="loader-track"><i id="loader-fill"></i></div><div id="loader-name"></div></div>
     <div id="bar">
         <button id="play" type="button">Pause</button>
+        <button id="mode" type="button" title="Split / A only / B only (keys 1 2 3, space flips)">A | B</button>
         <button id="speed" type="button" title="Slow motion">1×</button>
         <input id="scrub" type="range" min="0" max="1" step="0.001" value="0" aria-label="Time">
         <span id="clock">0.00 / 0.00 s</span>
+        <button id="bg" type="button" title="Random background colour">BG</button>
         <button id="sound" type="button" hidden>Enable sound</button>
     </div>
     <script type="module" src="./compare.js"></script>

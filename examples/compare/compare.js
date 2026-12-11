@@ -10,10 +10,11 @@ const titleA = params.get("la") ?? (params.has("a") ? fileName(srcA) : "Before")
 const titleB = params.get("lb") ?? (params.has("b") ? fileName(srcB) : "After");
 const useWebgpu = params.has("webgpu") ? params.get("webgpu") !== "0" : !!navigator.gpu;
 const soundVolume = params.has("volume") ? Number(params.get("volume")) : 1;
+const listSrc = params.get("list"); // JSON [{ label, src, note? }]: two menus to pick A and B
 
 const $ = (id) => document.getElementById(id);
 const touch = $("touch"), line = $("line"), canvasB = $("canvas-b");
-const playButton = $("play"), speedButton = $("speed"), scrub = $("scrub"), clockLabel = $("clock"), soundButton = $("sound");
+const playButton = $("play"), modeButton = $("mode"), bgButton = $("bg"), speedButton = $("speed"), scrub = $("scrub"), clockLabel = $("clock"), soundButton = $("sound");
 const loader = $("loader"), loaderPct = $("loader-pct"), loaderFill = $("loader-fill");
 
 function fileName(src) {
@@ -39,9 +40,24 @@ const clock = {
         this.set(t);
     },
 };
+let range = null; // the clips' active range (both files), once they are open
+const clipTime = () => range ? range.start + (((clock.now() % range.length) + range.length) % range.length) : clock.now();
+
+// the part of the timeline the clips are active in (format.md 5): a file cut from a longer take (e.g. frames 500-620 of
+// it) is empty before that, so the clock plays and loops only this range. The whole timeline for most files.
+function activeRange(players) {
+    let start = Infinity, end = -Infinity;
+    for (const p of players) {
+        for (const clip of p.manifest.clips) {
+            start = Math.min(start, Math.max(0, clip.global?.activeTimeStart ?? 0));
+            end = Math.max(end, Math.min(p.duration, clip.global?.activeTimeEnd ?? p.duration));
+        }
+    }
+    return end > start ? { start, length: end - start } : { start: 0, length: Math.max(...players.map((p) => p.duration)) };
+}
 
 // zoom 0 = the whole performer, 1 = the face; the target and distance follow it
-const view = { yaw: 0, pitch: -4, zoom: 0, body: new pc.Vec3(0, 1, 0), head: new pc.Vec3(0, 1.6, 0), headTop: 1.75, headR: 0.13, far: 3 };
+const view = { yaw: Number(params.get("yaw") ?? 0), pitch: Number(params.get("pitch") ?? -4), zoom: 0, body: new pc.Vec3(0, 1, 0), head: new pc.Vec3(0, 1.6, 0), headTop: 1.75, headR: 0.13, far: 3 };
 const camTarget = new pc.Vec3(), camRotation = new pc.Quat(), camOffset = new pc.Vec3();
 
 const TAN_V = Math.tan(25 * Math.PI / 180); // half the camera's vertical field of view (fov 50)
@@ -78,6 +94,10 @@ async function makeApp(canvas) {
     camera.addComponent("camera", { clearColor: new pc.Color(0, 0, 0), fov: 50, nearClip: 0.01, farClip: 500 });
     app.root.addChild(camera);
     app.on("update", () => placeCamera(camera));
+    // the engine skips splats under minPixelSize px radius or minContribution px of opacity x area (as in the viewer):
+    // that drops fine detail, which is what a comparison looks at. Off by default here too.
+    app.scene.gsplat.minPixelSize = params.has("minPixelSize") ? Number(params.get("minPixelSize")) : 0;
+    app.scene.gsplat.minContribution = params.has("minContribution") ? Number(params.get("minContribution")) : 0;
     app.start();
     return { app, camera, device: device.isWebGPU ? "WebGPU" : "WebGL 2" };
 }
@@ -86,14 +106,47 @@ const A = await makeApp($("canvas-a"));
 const B = await makeApp(canvasB);
 B.camera.addComponent("audiolistener");
 
-// ---------------------------------------------------------------- the line
-let split = 0.5;
+// ---------------------------------------------------------------- background: bg=<rrggbb> or bg=random, the button picks a random one
+function setBackground(hex) {
+    const v = parseInt(hex, 16);
+    for (const { camera } of [A, B]) camera.camera.clearColor = new pc.Color((v >> 16 & 255) / 255, (v >> 8 & 255) / 255, (v & 255) / 255);
+    bgButton.textContent = `BG #${hex}`;
+}
+const randomHex = () => Math.floor(Math.random() * 0x1000000).toString(16).padStart(6, "0");
+const bgParam = params.get("bg")?.replace(/^#/, "");
+setBackground(bgParam === "random" ? randomHex() : /^[0-9a-f]{6}$/i.test(bgParam ?? "") ? bgParam : "000000");
+bgButton.addEventListener("click", () => setBackground(randomHex()));
+
+// ---------------------------------------------------------------- the line; mode "A" / "B" shows one clip over the whole screen
+let split = 0.5, mode = "split";
 function setSplit(x) {
     split = Math.min(Math.max(x / window.innerWidth, 0), 1);
-    const pct = `${(split * 100).toFixed(3)}%`;
+    applyMode();
+}
+function applyMode() {
+    const pct = mode === "A" ? "100%" : mode === "B" ? "0%" : `${(split * 100).toFixed(3)}%`;
+    line.hidden = mode !== "split";
     line.style.left = pct;
     canvasB.style.clipPath = `inset(0 0 0 ${pct})`;
+    modeButton.textContent = mode === "split" ? "A | B" : `${mode} only`;
 }
+const MODES = ["split", "A", "B"];
+function setMode(m) {
+    mode = m;
+    applyMode();
+}
+modeButton.addEventListener("click", () => setMode(MODES[(MODES.indexOf(mode) + 1) % MODES.length]));
+// keys: 1 = A only, 2 = B only, 3 = split, space = A <-> B (flicker between the two at the same moment)
+window.addEventListener("keydown", (e) => {
+    if (e.target instanceof HTMLSelectElement) return;
+    if (e.key === "1") setMode("A");
+    else if (e.key === "2") setMode("B");
+    else if (e.key === "3") setMode("split");
+    else if (e.key === " ") {
+        e.preventDefault();
+        setMode(mode === "A" ? "B" : "A");
+    }
+});
 
 // ---------------------------------------------------------------- input: mouse moves the line, drag turns, wheel / pinch zooms
 const pointers = new Map();
@@ -110,7 +163,7 @@ touch.addEventListener("pointerdown", (e) => {
         return;
     }
     // touch / pen: grabbing near the line moves it, anywhere else turns; a mouse always turns (the line follows hover)
-    if (e.pointerType !== "mouse" && Math.abs(e.clientX - split * window.innerWidth) < 40) lineDrag = true;
+    if (e.pointerType !== "mouse" && mode === "split" && Math.abs(e.clientX - split * window.innerWidth) < 40) lineDrag = true;
     else {
         turning = { x: e.clientX, y: e.clientY };
         touch.classList.add("turning");
@@ -125,7 +178,7 @@ touch.addEventListener("pointermove", (e) => {
         view.yaw -= (e.clientX - turning.x) * 0.3;
         view.pitch = Math.max(-80, Math.min(80, view.pitch - (e.clientY - turning.y) * 0.3));
         turning = { x: e.clientX, y: e.clientY };
-    } else if (lineDrag || (e.pointerType === "mouse" && e.buttons === 0)) {
+    } else if (mode === "split" && (lineDrag || (e.pointerType === "mouse" && e.buttons === 0))) {
         setSplit(e.clientX);
     }
 });
@@ -156,7 +209,7 @@ playButton.addEventListener("click", () => {
 });
 scrub.addEventListener("pointerdown", () => (scrubbing = true));
 scrub.addEventListener("pointerup", () => (scrubbing = false));
-scrub.addEventListener("input", () => clock.set(Number(scrub.value)));
+scrub.addEventListener("input", () => clock.set(Number(scrub.value) - (range?.start ?? 0)));
 
 // slow motion: 1x -> 1/2x -> 1/4x; the soundtrack pauses while slowed (the player would keep re-syncing it)
 const SPEEDS = [1, 0.5, 0.25];
@@ -178,15 +231,43 @@ const viewer = { A, B, clock, view, players: [], setSplit };
 window.asogCompare = viewer;
 B.app.on("update", () => {
     const p = viewer.players[1] ?? viewer.players[0];
-    if (!p) return;
+    if (!p || !range) return;
     if (!scrubbing) scrub.value = String(p.time);
-    clockLabel.textContent = `${fmt(p.time)} / ${fmt(p.duration)} s`;
+    clockLabel.textContent = `${fmt(p.time)} / ${fmt(range.start + range.length)} s`;
 });
 
 function setLabel(id, title, player) {
     const el = $(id);
     el.querySelector("b").textContent = title;
     el.querySelector("span").textContent = `${(player.stats.fileBytes / 1e6).toFixed(0)} MB · ${(player.numSplats / 1e6).toFixed(2)}M splats`;
+}
+
+// ---------------------------------------------------------------- menus: list=<json> picks A and B (the page reloads with them)
+if (listSrc) {
+    try {
+        const list = await (await fetch(listSrc)).json();
+        const base = new URL(listSrc, location.href);
+        const abs = (src) => new URL(src, base).href;
+        for (const [id, key, src] of [["pick-a", "a", srcA], ["pick-b", "b", srcB]]) {
+            const select = $(id);
+            const current = new URL(src, location.href).href;
+            for (const item of list) {
+                const option = new Option(item.note ? `${item.label} · ${item.note}` : item.label, abs(item.src));
+                option.dataset.label = item.label;
+                option.selected = option.value === current;
+                select.add(option);
+            }
+            select.hidden = false;
+            select.addEventListener("change", () => {
+                const option = select.selectedOptions[0];
+                params.set(key, option.value);
+                params.set(key === "a" ? "la" : "lb", option.dataset.label);
+                location.search = params.toString();
+            });
+        }
+    } catch (e) {
+        console.warn(`list ${listSrc}: ${e.message}`);
+    }
 }
 
 // ---------------------------------------------------------------- load both
@@ -200,7 +281,7 @@ const showProgress = () => {
 };
 try {
     const load = (app, src, i) => AsogPlayer.load(app, src, app.root, {
-        getTime: () => clock.now(),
+        getTime: clipTime,
         volume: 0, // muted until "Enable sound"
         onProgress: (p) => {
             progress[i] = p;
@@ -209,7 +290,10 @@ try {
     });
     const [pa, pb] = await Promise.all([load(A.app, srcA, 0), load(B.app, srcB, 1)]);
     viewer.players = [pa, pb];
-    scrub.max = String(Math.max(pa.duration, pb.duration));
+    range = activeRange([pa, pb]);
+    clock.set(0);
+    scrub.min = String(range.start);
+    scrub.max = String(range.start + range.length);
     setLabel("label-a", titleA, pa);
     setLabel("label-b", titleB, pb);
 
@@ -225,7 +309,8 @@ try {
     view.head.set(view.body.x, hi.y - 0.08 * height, view.body.z);
     view.headTop = hi.y;
     view.headR = 0.085 * height; // half the head's height, hair included
-    view.far = size / (2 * Math.tan(25 * Math.PI / 180)) * 1.15;
+    // fit the height and width, from in front of the nearest performer (two dancers can stand a metre apart in depth)
+    view.far = size / (2 * Math.tan(25 * Math.PI / 180)) * 1.15 + Math.max(hi.x - lo.x, hi.z - lo.z) / 2;
 
     sound = pb.hasAudio ? [pb, B.app] : pa.hasAudio ? [pa, A.app] : null;
     if (sound) {
