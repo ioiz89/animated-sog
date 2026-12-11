@@ -73,7 +73,8 @@ const PIXEL_FORMATS = {
  * @property {number} [lookahead] - v2: load the segments that start within this many seconds (default 4)
  * @property {number} [preroll] - v2: add a segment to the scene this many seconds before it starts (default 0.5)
  * @property {string | URL} [upgrade] - v2: URL of a v2 file of the same clip with more splats and the same segments
- *   (times and clips); fetched in the background, stored in the browser and swapped in segment by segment
+ *   (times and clips); fetched in the background, stored in the browser and swapped in segment by segment. The
+ *   clip's own URL keeps its own segments in the browser: later loops and visits play them without the network
  */
 
 /**
@@ -184,7 +185,7 @@ export class AsogPlayer {
         this._firstFrame = null;  // v2: { resolve, reject } until the segments of the current time are ready
         this._onPartProgress = (part, progress) => {}; // v2: load progress of the first frame's segments
         this._onPartDone = (part) => {};
-        /** @type {{ file: any, manifest: any, source: string, shTex: pc.Texture, clipTex: pc.Texture, store: import("../core/store.js").SegmentStore, prefix: string, stored: Set<number>, retryAt: number[], reader: any, full: boolean } | null} */
+        /** @type {{ file: any, manifest: any, source: string, own: boolean, shTex: pc.Texture, clipTex: pc.Texture, store: import("../core/store.js").SegmentStore, prefix: string, stored: Set<number>, retryAt: number[], reader: any, full: boolean } | null} */
         this._hq = null;
         /** @type {Error | null} upgrade: why it stopped or the last failed fetch (playing goes on) */
         this.upgradeError = null;
@@ -491,7 +492,9 @@ export class AsogPlayer {
             const prefix = `${source}|${m.count}|${m.segments.reduce((sum, s) => sum + s.byteLength, 0)}|`;
             const stored = new Set((await store.keys(prefix)).map((key) => Number(key.slice(prefix.length))));
             if (this._destroyed) throw new Error("AsogPlayer destroyed while loading");
-            this._hq = { file, manifest: m, source, shTex, clipTex, store, prefix, stored, retryAt: m.segments.map(() => 0), reader: null, full: false };
+            // the clip's own file: stored segments only spare the network, nothing to swap
+            const isOwn = source === new URL(this._source, typeof location !== "undefined" ? location.href : undefined).href;
+            this._hq = { file, manifest: m, source, own: isOwn, shTex, clipTex, store, prefix, stored, retryAt: m.segments.map(() => 0), reader: null, full: false };
         } catch (e) {
             file.reader.cancel();
             store?.close();
@@ -566,6 +569,7 @@ export class AsogPlayer {
     // rebuilds the parts in memory whose upgrade is stored; _update swaps each in when it is ready
     async _swapUpgrades() {
         const hq = this._hq;
+        if (hq.own) return;
         while (!this._destroyed) {
             const t = this._clock();
             const part = this._parts.find((p) => p.state === "ready" && !p.hq && !p.replacement && hq.stored.has(p.index) && this._wanted(p, t));
@@ -621,6 +625,8 @@ export class AsogPlayer {
         const segs = hq.manifest.segments;
         const ready = this._parts.filter((p) => p.state === "ready" && p.entity?.enabled);
         return {
+            /** the clip's own file (stored only to spare the network) */
+            own: hq.own,
             segments: segs.length,
             stored: hq.stored.size,
             bytesStored: [...hq.stored].reduce((sum, k) => sum + segs[k].byteLength, 0),
