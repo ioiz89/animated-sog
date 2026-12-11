@@ -802,6 +802,15 @@ export class AsogPlayer {
     }
 
     /** true once the soundtrack is decoded and attached */
+    /** seconds into the soundtrack at clip time 0 (option soundtrackOffset; may be changed while playing) */
+    get soundtrackOffset() {
+        return this._soundOffset;
+    }
+
+    set soundtrackOffset(value) {
+        this._soundOffset = value;
+    }
+
     get hasAudio() {
         return !!this._audioSlot;
     }
