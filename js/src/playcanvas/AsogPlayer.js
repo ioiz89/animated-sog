@@ -75,6 +75,10 @@ const PIXEL_FORMATS = {
  * @property {string | URL} [upgrade] - v2: URL of a v2 file of the same clip with more splats and the same segments
  *   (times and clips); fetched in the background, stored in the browser and swapped in segment by segment. The
  *   clip's own URL keeps its own segments in the browser: later loops and visits play them without the network
+ * @property {string | URL} [soundtrack] - URL of a sound file to play with the clip, kept in sync like an embedded
+ *   soundtrack (used when the file has none)
+ * @property {number} [soundtrackOffset] - seconds into the soundtrack at clip time 0 (default 0): a clip that starts
+ *   after the song does (e.g. 13 frames: 0.4333). The sound is cut where the clip loops.
  */
 
 /**
@@ -174,6 +178,7 @@ export class AsogPlayer {
         this._audioAsset = null;
         this._audioSlot = null;
         this._audioTarget = 0;    // the sound position asked for on the last frame
+        this._soundOffset = 0;    // seconds into the sound at clip time 0 (option soundtrackOffset)
         this._worker = null;
         this._sortIds = 0;
         /** @type {Map<number, Part>} */
@@ -230,10 +235,19 @@ export class AsogPlayer {
         this._started = true;
         this._update();
         this.app.on("update", this._onUpdate);
-        if (audio) {
+        const soundtrack = !audio && this.options.soundtrack && this.options.audio && !!this.app.systems.sound;
+        if (audio || soundtrack) {
             try {
-                await this._startAudio(audio.data);
+                if (soundtrack) {
+                    const resp = await fetch(this.options.soundtrack, { signal: this._abort.signal });
+                    if (!resp.ok) throw new Error(`asog: soundtrack download failed, HTTP ${resp.status}`);
+                    this._soundOffset = this.options.soundtrackOffset ?? 0;
+                    await this._startAudio(new Uint8Array(await resp.arrayBuffer()));
+                } else {
+                    await this._startAudio(audio.data);
+                }
             } catch (e) {
+                if (this._destroyed) throw e;
                 this.audioError = e;
             }
         }
@@ -814,7 +828,7 @@ export class AsogPlayer {
             asset: this._audioAsset.id,
             loop: false,
             autoPlay: false,
-            duration: this.duration,
+            duration: this.duration + this._soundOffset,
             volume: o.volume,
         });
     }
@@ -832,7 +846,7 @@ export class AsogPlayer {
         }
         if (slot.isPaused) slot.resume();
         // what is heard now left the audio graph outputLatency ago
-        const target = (this.time + (context.baseLatency || 0) + (context.outputLatency || 0)) % this.duration;
+        const target = (this.time + (context.baseLatency || 0) + (context.outputLatency || 0)) % this.duration + this._soundOffset;
         const wrapped = target < this._audioTarget; // the clip looped (or was scrubbed back): start over
         this._audioTarget = target;
         // slot.duration: the sound's length, at most the clip's; a shorter sound is silent for the rest of the loop

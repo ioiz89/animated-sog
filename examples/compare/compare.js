@@ -10,6 +10,8 @@ const titleA = params.get("la") ?? (params.has("a") ? fileName(srcA) : "Before")
 const titleB = params.get("lb") ?? (params.has("b") ? fileName(srcB) : "After");
 const useWebgpu = params.has("webgpu") ? params.get("webgpu") !== "0" : !!navigator.gpu;
 const soundVolume = params.has("volume") ? Number(params.get("volume")) : 1;
+const soundtrack = params.get("audio"); // audio=<url>&audioOffset=<s>: a soundtrack in sync with the clips (played by B)
+const soundtrackOffset = Number(params.get("audioOffset") ?? 0);
 const listSrc = params.get("list"); // JSON [{ label, src, note? }]: two menus to pick A and B
 
 const $ = (id) => document.getElementById(id);
@@ -282,6 +284,7 @@ const showProgress = () => {
 try {
     const load = (app, src, i) => AsogPlayer.load(app, src, app.root, {
         getTime: clipTime,
+        ...(soundtrack && i === 1 ? { soundtrack, soundtrackOffset, positional: false } : {}),
         volume: 0, // muted until "Enable sound"
         onProgress: (p) => {
             progress[i] = p;

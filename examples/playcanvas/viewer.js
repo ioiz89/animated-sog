@@ -12,6 +12,9 @@ const lookahead = params.has("lookahead") ? Number(params.get("lookahead")) : un
 // swapped in segment by segment (AsogPlayer option upgrade); the clip starts at src's quality. cache=1: src itself is
 // kept in the browser, so later loops and visits play it without the network
 const upgrade = params.get("upgrade") ?? (params.get("cache") === "1" ? src : undefined);
+// audio=<url of a sound file>&audioOffset=<seconds into it at clip time 0>: a soundtrack kept in sync with the clip
+const soundtrack = params.get("audio") ?? undefined;
+const soundtrackOffset = Number(params.get("audioOffset") ?? 0);
 // start view (optional): target=x,y,z and cam=x,y,z in the clip's own coordinates (cam sets distance and angles),
 // zoom=<factor on the framed distance>, yaw=<deg>, pitch=<deg>, spin=0 stops the idle auto-rotate
 const vec3Param = (name) => params.get(name)?.split(",").map(Number);
@@ -195,6 +198,7 @@ try {
         volume: 0, // muted until "Enable sound"
         ...(lookahead > 0 ? { lookahead } : {}),
         ...(upgrade ? { upgrade } : {}),
+        ...(soundtrack ? { soundtrack, soundtrackOffset, positional: false } : {}), // music: not quieter with distance
         onProgress: (p) => {
             loaderPct.textContent = `${Math.round(p * 100)} %`;
             loaderFill.style.width = `${p * 100}%`;
