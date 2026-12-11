@@ -47,6 +47,10 @@ const CENTERS_COPY_RATE = 240e6;
 const IDLE_MS = 50;     // v2: how often the loader looks again when there is nothing to load
 const RETRY_MS = 2000;  // v2: wait before loading a segment again whose load failed
 const UPGRADE_WAIT_MS = 200; // upgrade: how often the fetcher looks again while the stream needs the network
+// v2: once the clip holds for a missing segment, it plays on only when the segments of the next this many seconds are
+// in (at most 3/4 of lookahead): resuming as soon as the current one arrived held again at the next, many short
+// stops that chop the soundtrack
+const REBUFFER_SECONDS = 3;
 
 const PIXEL_FORMATS = {
     rgba8: pc.PIXELFORMAT_RGBA8,
@@ -149,6 +153,7 @@ export class AsogPlayer {
         this.buffering = false;
         this._held = 0;           // v2: seconds the clip has been held behind getTime() while buffering
         this._holdAt = null;      // v2: the clip time the first load waits at (the clock stands still until it shows)
+        this._rebuffering = false; // v2: holding until REBUFFER_SECONDS are in
         this._lastWall = NaN;     // getTime() on the last frame
         /** @type {{ fileBytes: number, decodeMs: number, halfOverflow: number, loadMs: number, firstFrameBytes: number, segmentLoads: number } | null} */
         this.stats = null;
@@ -433,6 +438,17 @@ export class AsogPlayer {
                 onProgress: (p) => this._onPartProgress(part, p),
             });
             part.reader = reader;
+            const hq = this._hq;
+            if (hq?.own && !hq.full && !hq.stored.has(part.index)) {
+                // the clip's own file kept in the browser: keep what this load downloads (a separate fetch for the
+                // store would wait for an idle network, which a heavy clip never leaves)
+                const bytes = await reader.read(start, part.seg.byteLength);
+                hq.store.put(hq.prefix + part.index, bytes).then(() => hq.stored.add(part.index), (e) => {
+                    hq.full = true;
+                    this.upgradeError = e;
+                });
+                reader = new SliceReader(bytes, start);
+            }
         } else {
             if (!this._seq || this._seq.position > start) {
                 // behind the download (the loop wrapped, or a seek back): download the file again
@@ -544,7 +560,7 @@ export class AsogPlayer {
             const t = this._clock();
             const now = performance.now();
             const streamBusy = this.buffering || this._parts.some((p) => p.state !== "ready" && !hq.stored.has(p.index) && this._wanted(p, t));
-            const todo = segs.map((s, k) => k).filter((k) => !hq.stored.has(k) && now >= hq.retryAt[k]);
+            const todo = segs.map((s, k) => k).filter((k) => !hq.stored.has(k) && now >= hq.retryAt[k] && this._parts[k].state !== "loading");
             if (streamBusy || !todo.length) {
                 if (!todo.length && hq.stored.size === segs.length) return;
                 await new Promise((resolve) => setTimeout(resolve, UPGRADE_WAIT_MS));
@@ -924,7 +940,12 @@ export class AsogPlayer {
         if (!running) this._held = 0;
         this._lastWall = wall;
         this.time = this._clock();
-        this.buffering = this.segmented && this._parts.some((p) => p.state !== "ready" && timeUntilSegment(p.seg, this.time, this.duration) === 0);
+        if (this.segmented) {
+            const missing = (ahead) => this._parts.some((p) => p.state !== "ready" && timeUntilSegment(p.seg, this.time, this.duration) <= ahead);
+            if (missing(0)) this._rebuffering = true;
+            else if (this._rebuffering && !missing(Math.min(REBUFFER_SECONDS, this.options.lookahead * 0.75))) this._rebuffering = false;
+        }
+        this.buffering = this.segmented && this._rebuffering;
         if (this.buffering && running) {
             this._held += step;
             this.time = this._clock();
