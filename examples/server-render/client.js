@@ -16,12 +16,7 @@ const focal = Number(params.get("focal") ?? 0);
 const maxZoom = params.has("maxZoom") ? Number(params.get("maxZoom")) : 1.5;
 // audio=<url of a sound file>&audioOffset=<seconds into it at clip time 0>: a soundtrack in sync with the frames shown
 const audioSrc = params.get("audio");
-let audioOffset = Number(params.get("audioOffset") ?? 0);
-// [ and ] shift the soundtrack by 10 ms (with shift 100 ms) to line it up by ear; the info line shows the offset
-window.addEventListener("keydown", (e) => {
-    if (!audio || (e.key !== "[" && e.key !== "]" && e.key !== "{" && e.key !== "}")) return;
-    audioOffset = Math.round((audioOffset + (e.shiftKey ? 0.1 : 0.01) * (e.key === "]" || e.key === "}" ? 1 : -1)) * 1000) / 1000;
-});
+const audioOffset = Number(params.get("audioOffset") ?? 0);
 
 const $ = (id) => document.getElementById(id);
 const canvas = $("canvas"), ctx = canvas.getContext("2d"), info = $("info"), status = $("status");
@@ -198,8 +193,7 @@ function connect() {
             const now = performance.now();
             if (now - fpsSince > 1000) { fps = frames * 1000 / (now - fpsSince); frames = 0; fpsSince = now; }
             info.textContent = `${info.dataset.clip}\n${canvas.width}×${canvas.height} · ${fps.toFixed(0)} fps · `
-                + `render ${m.ms} ms · ${m.splats.toLocaleString("en")} drawn`
-                + (audio ? `\naudio offset ${audioOffset.toFixed(3)} s ([ / ] ±10 ms, shift ±100 ms: larger = sound earlier)` : "");
+                + `render ${m.ms} ms · ${m.splats.toLocaleString("en")} drawn`;
         } else if (m.type === "error") {
             inFlight = Math.max(0, inFlight - 1);
             sent.shift();
