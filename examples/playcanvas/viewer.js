@@ -24,9 +24,15 @@ window.addEventListener("keydown", (e) => {
     showInfo();
 });
 // start view (optional): target=x,y,z and cam=x,y,z in the clip's own coordinates (cam sets distance and angles),
-// zoom=<factor on the framed distance>, yaw=<deg>, pitch=<deg>, spin=0 stops the idle auto-rotate
+// zoom=<factor on the framed distance>, yaw=<deg>, pitch=<deg>, spin=0 stops the idle auto-rotate,
+// fov=<vertical deg> (default 50), or focal=<px>: the fov follows the canvas so that a pixel of a capture camera with
+// this focal length (its fy) is one screen pixel; with that camera's cam= the take starts at the resolution it was filmed in
+// maxZoom=<how much closer than the start view the wheel may go> (default 1.5: closer, the splats break up; 0: no limit)
 const vec3Param = (name) => params.get(name)?.split(",").map(Number);
 const spin = params.get("spin") !== "0";
+const fov = params.has("fov") ? Number(params.get("fov")) : 50;
+const focal = Number(params.get("focal") ?? 0);
+const maxZoom = params.has("maxZoom") ? Number(params.get("maxZoom")) : 1.5;
 
 const $ = (id) => document.getElementById(id);
 const info = $("info"), playButton = $("play"), scrub = $("scrub"), clockLabel = $("clock"), soundButton = $("sound");
@@ -51,7 +57,7 @@ app.scene.gsplat.minPixelSize = params.has("minPixelSize") ? Number(params.get("
 app.scene.gsplat.minContribution = params.has("minContribution") ? Number(params.get("minContribution")) : 0;
 
 const camera = new pc.Entity("camera");
-camera.addComponent("camera", { clearColor: new pc.Color(0, 0, 0), fov: 50, nearClip: 0.01, farClip: 500 });
+camera.addComponent("camera", { clearColor: new pc.Color(0, 0, 0), fov, nearClip: 0.01, farClip: 500 });
 camera.addComponent("audiolistener");
 app.root.addChild(camera);
 
@@ -97,7 +103,7 @@ function activeRange(players) {
 }
 
 // ---------------------------------------------------------------- orbit camera
-const orbit = { yaw: 0, pitch: -5, distance: 3, target: new pc.Vec3(0, 1, 0), idleSince: 0 };
+const orbit = { yaw: 0, pitch: -5, distance: 3, minDistance: 0.05, maxDistance: 200, target: new pc.Vec3(0, 1, 0), idleSince: 0 };
 let drag = null;
 canvas.addEventListener("contextmenu", (e) => e.preventDefault());
 canvas.addEventListener("pointerdown", (e) => {
@@ -123,13 +129,15 @@ canvas.addEventListener("pointerup", () => {
 });
 canvas.addEventListener("wheel", (e) => {
     e.preventDefault();
-    orbit.distance = Math.max(0.05, Math.min(200, orbit.distance * Math.exp(e.deltaY * 0.001)));
+    orbit.distance = Math.max(orbit.minDistance, Math.min(orbit.maxDistance, orbit.distance * Math.exp(e.deltaY * 0.001)));
     orbit.idleSince = performance.now();
 }, { passive: false });
 
 const camRotation = new pc.Quat();
 const camOffset = new pc.Vec3();
+const fovNow = () => focal > 0 ? 2 * Math.atan(device.height / 2 / focal) * 180 / Math.PI : fov;
 function updateCamera(dt) {
+    camera.camera.fov = fovNow();
     if (spin && !drag && performance.now() - orbit.idleSince > 2500) orbit.yaw += 8 * dt; // slow auto-rotate
     camRotation.setFromEulerAngles(orbit.pitch, orbit.yaw, 0);
     camRotation.transformVector(pc.Vec3.BACK, camOffset).mulScalar(orbit.distance);
@@ -167,7 +175,15 @@ function showInfo() {
                 + `${r.loading.length ? ` · loading ${r.loading.join(", ")}` : ""}${p.buffering ? " · buffering" : ""}`
                 + `${p.streamError ? ` · ${p.streamError.message}` : ""}`);
         }
-        if (p.hasAudio && soundtrack) lines.push(`audio offset ${p.soundtrackOffset.toFixed(3)} s ([ / ] ±10 ms, shift ±100 ms: larger = sound earlier)`);
+        if (p.hasAudio && soundtrack) {
+            const ctx = app.systems.sound.context;
+            lines.push(`audio offset ${p.soundtrackOffset.toFixed(3)} s ([ / ] ±10 ms, shift ±100 ms: larger = sound earlier)`
+                + ` · drift ${Math.round(p.audioDrift * 1000)} ms · seeks ${p.audioSeeks}`
+                + ` · output latency ${Math.round(((ctx.baseLatency || 0) + (ctx.outputLatency || 0)) * 1000)} ms · ${ctx.sampleRate} Hz`);
+        }
+        if (p.sortStats?.ms) {
+            lines.push(`sort ${Math.round(p.sortStats.ms)} ms · order on screen ${Math.round(p.sortStats.latency * 1000)} ms after its job`);
+        }
         const u = p.upgrade;
         if (u) {
             lines.push(`${u.own ? "kept in the browser" : "full quality"}: ${u.stored}/${u.segments} segments stored`
@@ -206,6 +222,10 @@ try {
         getTime: clipTime,
         volume: 0, // muted until "Enable sound"
         ...(lookahead > 0 ? { lookahead } : {}),
+        // WebGL: sorter=engine sorts as before the player's own sort worker (AsogPlayer option sorter), to compare
+        ...(params.has("sorter") ? { sorter: params.get("sorter") } : {}),
+        ...(params.has("sortLead") ? { sortLead: Number(params.get("sortLead")) } : {}),
+        ...(params.has("centersRate") ? { centersRate: Number(params.get("centersRate")) } : {}),
         ...(upgrade ? { upgrade } : {}),
         ...(soundtrack ? { soundtrack, soundtrackOffset, positional: false } : {}), // music: not quieter with distance
         onProgress: (p) => {
@@ -224,7 +244,7 @@ try {
     player.entity.getWorldTransform().transformPoint(centre, orbit.target);
     const size = Math.max(max[0] - min[0], max[1] - min[1], max[2] - min[2]);
     // from in front of what is nearest the camera: two dancers can stand a metre apart in depth
-    orbit.distance = size / (2 * Math.tan(25 * Math.PI / 180)) * 1.25 + Math.max(max[0] - min[0], max[2] - min[2]) / 2;
+    orbit.distance = size / (2 * Math.tan(fovNow() / 2 * Math.PI / 180)) * 1.25 + Math.max(max[0] - min[0], max[2] - min[2]) / 2;
     const toWorld = (v) => player.entity.getWorldTransform().transformPoint(new pc.Vec3(...v), new pc.Vec3());
     const target = vec3Param("target"), cam = vec3Param("cam");
     if (target) orbit.target.copy(toWorld(target));
@@ -238,6 +258,7 @@ try {
     if (params.has("zoom")) orbit.distance *= Number(params.get("zoom"));
     if (params.has("yaw")) orbit.yaw += Number(params.get("yaw"));
     if (params.has("pitch")) orbit.pitch += Number(params.get("pitch"));
+    if (maxZoom > 0) orbit.minDistance = orbit.distance / maxZoom;
     if (player.hasAudio) {
         soundButton.hidden = false;
         soundButton.addEventListener("click", async () => {

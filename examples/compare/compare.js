@@ -13,6 +13,10 @@ const soundVolume = params.has("volume") ? Number(params.get("volume")) : 1;
 const soundtrack = params.get("audio"); // audio=<url>&audioOffset=<s>: a soundtrack in sync with the clips (played by B)
 const soundtrackOffset = Number(params.get("audioOffset") ?? 0);
 const listSrc = params.get("list"); // JSON [{ label, src, note? }]: two menus to pick A and B
+// cache=1: each v2 clip keeps its segments in the browser as they stream (as the viewer's cache=1), so a second loop
+// or visit plays from storage when the network cannot feed both clips; lookahead=<s> as in the viewer
+const cache = params.get("cache") === "1";
+const lookahead = params.has("lookahead") ? Number(params.get("lookahead")) : undefined;
 
 const $ = (id) => document.getElementById(id);
 const touch = $("touch"), line = $("line"), canvasB = $("canvas-b");
@@ -211,7 +215,10 @@ playButton.addEventListener("click", () => {
 });
 scrub.addEventListener("pointerdown", () => (scrubbing = true));
 scrub.addEventListener("pointerup", () => (scrubbing = false));
-scrub.addEventListener("input", () => clock.set(Number(scrub.value) - (range?.start ?? 0)));
+scrub.addEventListener("input", () => {
+    holdFrom = null;
+    clock.set(Number(scrub.value) - (range?.start ?? 0));
+});
 
 // slow motion: 1x -> 1/2x -> 1/4x; the soundtrack pauses while slowed (the player would keep re-syncing it)
 const SPEEDS = [1, 0.5, 0.25];
@@ -231,9 +238,19 @@ setSpeed(SPEEDS.find((x) => x === Number(params.get("speed"))) ?? 1);
 
 const viewer = { A, B, clock, view, players: [], setSplit };
 window.asogCompare = viewer;
+// streamed v2 clips: while either waits for a segment the shared clock holds, so both stay at the same moment (each
+// player alone holds only its own clock, and the clip with the slower stream fell seconds behind the other)
+let holdFrom = null;
 B.app.on("update", () => {
     const p = viewer.players[1] ?? viewer.players[0];
     if (!p || !range) return;
+    const waiting = viewer.players.some((q) => q.buffering);
+    for (const q of viewer.players) q._held = 0;
+    if (waiting && clock.playing && holdFrom === null) holdFrom = clock.now();
+    if (holdFrom !== null) {
+        if (waiting && clock.playing) clock.set(holdFrom);
+        else holdFrom = null;
+    }
     if (!scrubbing) scrub.value = String(p.time);
     clockLabel.textContent = `${fmt(p.time)} / ${fmt(range.start + range.length)} s`;
 });
@@ -284,6 +301,8 @@ const showProgress = () => {
 try {
     const load = (app, src, i) => AsogPlayer.load(app, src, app.root, {
         getTime: clipTime,
+        ...(cache ? { upgrade: src } : {}),
+        ...(lookahead > 0 ? { lookahead } : {}),
         ...(soundtrack && i === 1 ? { soundtrack, soundtrackOffset, positional: false } : {}),
         volume: 0, // muted until "Enable sound"
         onProgress: (p) => {

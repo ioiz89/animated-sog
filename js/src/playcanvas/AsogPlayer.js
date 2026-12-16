@@ -34,6 +34,7 @@ import { isWholeTimeline, timeUntilSegment } from "../core/segments.js";
 import { openSegmentStore } from "../core/store.js";
 import { centerBounds } from "../core/splats.js";
 import { sortWorkerSource } from "../core/worker.js";
+import { asogSortWorkerSource } from "./sort-worker.js";
 import { ASOG_CHUNK_GLSL, ASOG_CHUNK_WGSL } from "./chunks.js";
 
 const UPLOAD_BAND = 16 * 1024 * 1024; // bytes per WebGPU texture write, each copied into the GPU process
@@ -76,6 +77,15 @@ const PIXEL_FORMATS = {
  * @property {string} [name] - asset name (default "asog")
  * @property {number} [lookahead] - v2: load the segments that start within this many seconds (default 4)
  * @property {number} [preroll] - v2: add a segment to the scene this many seconds before it starts (default 0.5)
+ * @property {"clip" | "engine"} [sorter] - WebGL: "clip" (default): the engine's CPU sorter sorts with a worker of the
+ *   player's (sort-worker.js) that evaluates the moving splats itself at the clip time of each sort job, one job after
+ *   the other while the clip plays; "engine": the engine's own worker sorts the centres the player evaluates and
+ *   hands it a few times a second (paced by centersRate), the order up to a quarter second behind the motion
+ * @property {number} [sortLead] - WebGL: while the clip plays, sort by the centres this many seconds ahead of the clip
+ *   time: an order reaches the screen some time after its centres and stays there until the next (default: "clip",
+ *   1.5 times the measured time from a job to its order at the clip's rate; "engine", 0)
+ * @property {number} [centersRate] - WebGL, sorter "engine": bytes a second of centres given to the engine's sorter
+ *   (default 240e6)
  * @property {string | URL} [upgrade] - v2: URL of a v2 file of the same clip with more splats and the same segments
  *   (times and clips); fetched in the background, stored in the browser and swapped in segment by segment. The
  *   clip's own URL keeps its own segments in the browser: later loops and visits play them without the network
@@ -100,6 +110,7 @@ const PIXEL_FORMATS = {
  * @property {{ min: number[], max: number[] } | null} bounds
  * @property {boolean} moving - WebGL: has dynamic splats, so the worker re-evaluates its centres
  * @property {number} sortId - worker id of its centres (0: none)
+ * @property {number} motionId - sorter "clip": the engine resource id its motion is sorted under (0: none)
  * @property {boolean} sortBusy
  * @property {number} sortTime - the time of the centres last asked of the worker
  * @property {ArrayBuffer | null} spare - the centres buffer the worker gives back between jobs
@@ -189,6 +200,18 @@ export class AsogPlayer {
         /** @type {Map<number, Part>} */
         this._sortParts = new Map();
         this._nextSortAt = 0;     // performance.now() before which no new centres are asked for (CENTERS_COPY_RATE)
+        // WebGL, sorter "clip": the engine sorters that sort with a worker of ours, the moving parts' motion (by engine
+        // resource id: the message, until a sorter has it; null after) and the measured time from a sort job to its order
+        this._clipSort = !app.graphicsDevice.isWebGPU && this.options.sorter !== "engine";
+        this._sorters = [];
+        /** @type {Map<number, any>} */
+        this._motion = new Map();
+        this._sortPostedAt = 0;
+        this._sortAsked = NaN;    // the clip time of the last sort job
+        this._sortLatency = 0.05;
+        this._rate = 1;           // clip seconds a wall second, measured
+        /** WebGL, sorter "clip": the last sort job's worker time (ms), and job to order (s) */
+        this.sortStats = { ms: 0, latency: 0 };
         this._prevTime = NaN;
         this._modelInv = new pc.Mat4();
         this._onUpdate = this._update.bind(this);
@@ -485,7 +508,7 @@ export class AsogPlayer {
     _newPart(index, seg) {
         return {
             index, seg, state: "idle", retryAt: 0, entity: null, asset: null, sog: null, textures: [], reader: null,
-            bounds: null, moving: false, sortId: 0, sortBusy: false, sortTime: NaN, spare: null,
+            bounds: null, moving: false, sortId: 0, sortBusy: false, sortTime: NaN, spare: null, motionId: 0,
             hq: false, replacement: null, sorted: false,
         };
     }
@@ -739,7 +762,13 @@ export class AsogPlayer {
             resource.centers = data.centers;
             const A = data.motion.A;
             for (let i = 0; i < n && !part.moving; i++) part.moving = (A[i * 4 + 3] & 0x10000) === 0;
-            if (part.moving) {
+            if (part.moving && this._clipSort) {
+                part.motionId = resource.id;
+                part.sorted = true;
+                this._sendMotion({
+                    command: "asogInit", id: resource.id, n, centers: data.centers.slice(), A, B: data.motion.B, clips: data.clips.slice(),
+                });
+            } else if (part.moving) {
                 if (!this._worker) {
                     this._worker = new Worker(URL.createObjectURL(new Blob([sortWorkerSource()], { type: "application/javascript" })));
                     this._worker.onmessage = (e) => this._onSorted(e.data);
@@ -771,11 +800,15 @@ export class AsogPlayer {
 
     // takes a part out of the scene now and frees it two frames later (see destroy()); it can load again
     _release(part) {
-        const { entity, asset, textures, sortId } = part;
+        const { entity, asset, textures, sortId, motionId } = part;
         Object.assign(part, {
             state: "idle", entity: null, asset: null, textures: [], bounds: null, moving: false,
-            sortId: 0, sortBusy: false, sortTime: NaN, spare: null, sorted: false,
+            sortId: 0, sortBusy: false, sortTime: NaN, spare: null, sorted: false, motionId: 0,
         });
+        if (motionId) {
+            this._motion.delete(motionId);
+            for (const sorter of this._sorters) sorter.worker?.postMessage({ command: "asogRelease", id: motionId });
+        }
         if (sortId) {
             this._sortParts.delete(sortId);
             this._worker?.postMessage({ release: true, id: sortId });
@@ -950,6 +983,9 @@ export class AsogPlayer {
             this._held += step;
             this.time = this._clock();
         }
+        // the clip's rate (slow motion), from steps that are play (not a seek, a loop or the end of a hold)
+        const advance = this.time - this._prevTime;
+        if (running && step > 0 && advance > 0 && advance < 4 * step) this._rate += (advance / step - this._rate) * 0.1;
         this._modelInv.copy(this.entity.getWorldTransform()).invert();
         if (this._hq) this._swapReady();
         const now = performance.now();
@@ -975,11 +1011,13 @@ export class AsogPlayer {
                 part.sortTime = this.time;
                 const out = part.spare;
                 part.spare = null;
-                this._worker.postMessage({ id: part.sortId, time: this.time, out }, [out]);
+                const lead = this.time !== this._prevTime && !this.buffering ? (this.options.sortLead ?? 0) : 0;
+                this._worker.postMessage({ id: part.sortId, time: Math.min(this.time + lead, this.duration), out }, [out]);
                 sortBytes += part.seg.count * 12;
             }
         }
-        if (sortBytes) this._nextSortAt = now + sortBytes / CENTERS_COPY_RATE * 1000;
+        if (sortBytes) this._nextSortAt = now + sortBytes / (this.options.centersRate ?? CENTERS_COPY_RATE) * 1000;
+        if (this._clipSort) this._driveSorters();
         if (this._audioSlot) this._syncAudio();
     }
 
@@ -995,6 +1033,79 @@ export class AsogPlayer {
             this._release(old);
         }
         if (this.buffering) this._hq.reader?.cancel();
+    }
+
+    // WebGL, sorter "clip": each engine CPU sorter (the unified renderer's, one for each camera and layer; engine
+    // internals) sorts with a worker of ours, and while the clip plays it sorts again as soon as its last job is back
+    _driveSorters() {
+        // once more when it stops: the last job sorted ahead of the time it stopped at
+        const due = this.time !== this._prevTime || this._sortAsked !== this.time;
+        for (const camData of this.app.renderer.gsplatDirector?.camerasMap?.values() ?? []) {
+            for (const layerData of camData.layersMap?.values() ?? []) {
+                const manager = layerData.gsplatManager, sorter = manager?.cpuSorter;
+                if (!sorter) continue;
+                if (!sorter.asogPlayer) this._adoptSorter(manager, sorter);
+                if (sorter.asogPlayer === this && due && this._motion.size) manager.sortNeeded = true;
+            }
+        }
+    }
+
+    _adoptSorter(manager, sorter) {
+        const worker = new Worker(URL.createObjectURL(new Blob([asogSortWorkerSource()], { type: "application/javascript" })));
+        const post = worker.postMessage.bind(worker);
+        worker.postMessage = (msg, transfer) => {
+            if (msg?.command === "sort") {
+                msg.asogTime = this._sortAsked = this._sortTimeAhead();
+                this._sortPostedAt = performance.now();
+            }
+            post(msg, transfer);
+        };
+        worker.addEventListener("message", (e) => {
+            const latency = (performance.now() - this._sortPostedAt) / 1000;
+            this._sortLatency += (latency - this._sortLatency) * 0.2;
+            this.sortStats = { ms: e.data.sortTime, latency, ahead: e.data.asogTime - this.time };
+        });
+        worker.addEventListener("message", sorter.onSorted.bind(sorter));
+        // the engine's worker goes, with its job (its order buffer is lost; the sorter makes another)
+        sorter.worker.terminate();
+        sorter.worker = worker;
+        sorter.asogPlayer = this;
+        sorter.jobsInFlight = 0;
+        sorter.hasNewVersion = false;
+        sorter.pendingSorted = null;
+        sorter.centersSet.clear();
+        for (const [id, msg] of this._motion) {
+            if (!msg) continue;
+            post(msg, [msg.centers.buffer, msg.A.buffer, msg.B.buffer, msg.clips.buffer]);
+            this._motion.set(id, null);
+        }
+        const state = manager.world?.getState(manager.world.lastWorldStateVersion);
+        if (state) {
+            sorter.updateCentersForSplats(state.splats);
+            state.sortParametersSet = false;
+        }
+        manager.sortNeeded = true;
+        this._sorters.push(sorter);
+    }
+
+    // a moving part's motion to the sorters' workers, given (not copied: 50 bytes a splat) to the first; kept until there
+    // is one. A sorter made later (another camera or layer) sorts the parts it missed by their canonical centres.
+    _sendMotion(msg) {
+        const [first, ...rest] = this._sorters.filter((s) => s.worker);
+        if (!first) {
+            this._motion.set(msg.id, msg);
+            return;
+        }
+        this._motion.set(msg.id, null);
+        for (const sorter of rest) sorter.worker.postMessage(msg);
+        first.worker.postMessage(msg, [msg.centers.buffer, msg.A.buffer, msg.B.buffer, msg.clips.buffer]);
+    }
+
+    // the clip time a sort job asked for now sorts at: ahead while the clip plays, by when its order is on screen
+    _sortTimeAhead() {
+        if (this.time === this._prevTime || this.buffering) return this.time;
+        const lead = this.options.sortLead ?? Math.min(1.5 * this._sortLatency * this._rate, 0.5);
+        return Math.min(this.time + lead, this.duration);
     }
 
     // Is a CPU sorter drawing this part, and has none of those that do more than one sort job? (engine internals: the
@@ -1034,6 +1145,8 @@ export class AsogPlayer {
         this.app.off("update", this._onUpdate);
         this._worker?.terminate();
         this._worker = null;
+        for (const id of this._motion.keys()) for (const sorter of this._sorters) sorter.worker?.postMessage({ command: "asogRelease", id });
+        this._motion.clear();
         this._seq?.cancel();
         this._file?.reader.cancel();
         this._hq?.reader?.cancel();
