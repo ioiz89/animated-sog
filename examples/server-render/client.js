@@ -7,6 +7,13 @@ const renderScale = Number(params.get("scale") ?? 1);
 const quality = Number(params.get("quality") ?? 90);
 const spin = params.get("spin") === "1";
 const MAX_IN_FLIGHT = Number(params.get("inflight") ?? 2);
+// start view (optional), as the web viewer: target=x,y,z and cam=x,y,z in the file's coordinates, fov=<vertical deg>,
+// or focal=<px>: the fov follows the page so that a pixel of a capture camera with this focal length (its fy) is one
+// screen pixel (device pixels, at most 2 a CSS pixel, as the web viewer); maxZoom=<how much closer than the start view
+// the wheel may go> (default 1.5: closer, the splats break up; 0: no limit)
+const vec3Param = (name) => params.get(name)?.split(",").map(Number);
+const focal = Number(params.get("focal") ?? 0);
+const maxZoom = params.has("maxZoom") ? Number(params.get("maxZoom")) : 1.5;
 // audio=<url of a sound file>&audioOffset=<seconds into it at clip time 0>: a soundtrack in sync with the frames shown
 const audioSrc = params.get("audio");
 let audioOffset = Number(params.get("audioOffset") ?? 0);
@@ -32,10 +39,13 @@ scrub.addEventListener("input", () => { clock.seek(Number(scrub.value)); dirty =
 
 // ---------------------------------------------------------------- soundtrack
 // A frame shows the time it was asked for, a round trip later: the sound follows the clock minus that delay (smoothed
-// over the frames), seeks when it drifts more than MAX_DRIFT and pauses with the clock. What is heard left the audio
+// over the frames) and pauses with the clock. The delay of a frame varies on Wi-Fi: a seek at every swing of it chopped
+// the sound, so a drift up to MAX_DRIFT is made up by playing up to RATE_STEP faster or slower (pitch kept), and only a
+// larger one seeks. What is heard left the audio
 // graph the output latency ago (an AudioContext made on the click reports it), so the sound is that much ahead.
 // Browsers play sound only after a click: "Enable sound".
-const MAX_DRIFT = 0.06;
+const MAX_DRIFT = 0.5;
+const RATE_STEP = 0.04;
 const audio = audioSrc ? new Audio(audioSrc) : null;
 let soundOn = false, frameDelay = 0, lastAudioTarget = 0, latencyContext = null;
 const sent = [];   // send times of the requests in flight, oldest first
@@ -65,7 +75,15 @@ function syncAudio() {
         audio.play().catch(() => {});
         return;
     }
-    if (wrapped || Math.abs(audio.currentTime - target) > MAX_DRIFT) audio.currentTime = target;
+    const drift = target - audio.currentTime;
+    if (wrapped || Math.abs(drift) > MAX_DRIFT) {
+        audio.currentTime = target;
+        audio.playbackRate = 1;
+        return;
+    }
+    // within 20 ms: play on at the normal speed; beyond: catch up over about 2 s
+    const rate = Math.abs(drift) < 0.02 ? 1 : 1 + Math.max(-RATE_STEP, Math.min(RATE_STEP, drift / 2));
+    if (Math.abs(audio.playbackRate - rate) > 0.005) audio.playbackRate = rate;
 }
 
 // ---------------------------------------------------------------- background
@@ -83,7 +101,7 @@ bgButton.addEventListener("click", () => setBackground(randomHex()));
 // ---------------------------------------------------------------- orbit camera (display world: y up)
 // yaw -90 looks along +x, the direction of the capture's front cameras
 const orbit = { yaw: -90 + Number(params.get("yaw") ?? 0), pitch: 12 + Number(params.get("pitch") ?? 0),
-                distance: 4, target: [0, 1, 0], fov: 40 };
+                distance: 4, minDistance: 0.05, target: [0, 1, 0], fov: Number(params.get("fov") ?? 40) };
 let drag = null, dirty = true, idleSince = 0;
 canvas.addEventListener("pointerdown", (e) => { drag = { x: e.clientX, y: e.clientY, button: e.button }; canvas.setPointerCapture(e.pointerId); });
 canvas.addEventListener("pointerup", () => { drag = null; idleSince = performance.now(); });
@@ -98,14 +116,15 @@ canvas.addEventListener("pointermove", (e) => {
 });
 canvas.addEventListener("wheel", (e) => {
     e.preventDefault();
-    orbit.distance = Math.max(0.05, Math.min(200, orbit.distance * Math.exp(e.deltaY * 0.001)));
+    orbit.distance = Math.max(orbit.minDistance, Math.min(200, orbit.distance * Math.exp(e.deltaY * 0.001)));
     dirty = true;
 }, { passive: false });
 
+const fovForFocal = () => 2 * Math.atan(canvas.clientHeight * Math.min(devicePixelRatio, 2) / 2 / focal) * 180 / Math.PI;
 function camera() {
     const y = orbit.yaw * Math.PI / 180, p = orbit.pitch * Math.PI / 180, d = orbit.distance, [tx, ty, tz] = orbit.target;
     return { eye: [tx + d * Math.sin(y) * Math.cos(p), ty + d * Math.sin(p), tz + d * Math.cos(y) * Math.cos(p)],
-             target: orbit.target, up: [0, 1, 0], fov: orbit.fov };
+             target: orbit.target, up: [0, 1, 0], fov: focal > 0 ? fovForFocal() : orbit.fov };
 }
 
 // ---------------------------------------------------------------- frames
@@ -156,13 +175,24 @@ function connect() {
             scrub.max = String(m.duration);
             orbit.target = m.centre;
             orbit.distance = 3.3 * m.radius * Number(params.get("zoom") ?? 1);
+            const target = vec3Param("target"), cam = vec3Param("cam");
+            const display = ([x, y, z]) => [-x, -y, z];   // file -> display world (server.py Z180)
+            if (target) orbit.target = display(target);
+            if (cam) {
+                // camera() puts the eye at target + d (sin yaw cos pitch, sin pitch, cos yaw cos pitch)
+                const e = display(cam), d = e.map((v, i) => v - orbit.target[i]);
+                orbit.distance = Math.hypot(...d);
+                orbit.yaw = Math.atan2(d[0], d[2]) * 180 / Math.PI;
+                orbit.pitch = Math.asin(d[1] / orbit.distance) * 180 / Math.PI;
+            }
+            if (maxZoom > 0) orbit.minDistance = orbit.distance / maxZoom;
             status.hidden = true;
             info.dataset.clip = `${m.splats.toLocaleString("en")} splats · ${m.clips} clips · ${m.duration.toFixed(2)} s`;
             dirty = true;
         } else if (m.type === "frame") {
             inFlight = Math.max(0, inFlight - 1);
             const at = sent.shift();
-            if (at !== undefined) frameDelay += ((performance.now() - at) / 1000 - frameDelay) * 0.1;
+            if (at !== undefined) frameDelay += ((performance.now() - at) / 1000 - frameDelay) * 0.02;
             last = m;
             frames++;
             const now = performance.now();
