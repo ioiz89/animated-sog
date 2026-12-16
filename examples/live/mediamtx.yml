@@ -1,0 +1,45 @@
+# MediaMTX for app.py: app.py publishes each viewer's stream over RTSP on localhost, browsers read it over WebRTC.
+# WebRTC media goes over TCP (ICE-TCP) on one port, so it passes WSL's NAT through a single Windows port proxy and
+# needs no certificate (WebRTC works on plain http). Run: ./mediamtx mediamtx.yml
+logLevel: info
+
+# app.py -> MediaMTX (localhost only)
+rtsp: true
+rtspTransports: [tcp]
+rtspAddress: 127.0.0.1:8554
+
+# MediaMTX -> browsers. The WHEP requests come through the web server (Caddy: /live/whep/ -> 127.0.0.1:8889);
+# the media through TCP 8189, which Windows forwards from the PC's LAN address (run.sh sets it from LIVE_HOST).
+webrtc: true
+webrtcAddress: 127.0.0.1:8889
+webrtcLocalUDPAddress: ""
+webrtcLocalTCPAddress: :8189
+webrtcIPsFromInterfaces: false
+webrtcAdditionalHosts: []
+webrtcICEServers2: []
+
+rtmp: false
+hls: false
+srt: false
+api: false
+metrics: false
+pprof: false
+playback: false
+
+authInternalUsers:
+  # anyone may watch; only this machine may publish
+  - user: any
+    pass:
+    ips: []
+    permissions:
+      - action: read
+        path:
+  - user: any
+    pass:
+    ips: ["127.0.0.1", "::1"]
+    permissions:
+      - action: publish
+        path:
+
+paths:
+  all_others:
