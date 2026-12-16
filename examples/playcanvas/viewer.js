@@ -15,14 +15,6 @@ const upgrade = params.get("upgrade") ?? (params.get("cache") === "1" ? src : un
 // audio=<url of a sound file>&audioOffset=<seconds into it at clip time 0>: a soundtrack kept in sync with the clip
 const soundtrack = params.get("audio") ?? undefined;
 const soundtrackOffset = Number(params.get("audioOffset") ?? 0);
-// [ and ] shift the soundtrack by 10 ms (with shift 100 ms) to line it up by ear; the info line shows the offset
-window.addEventListener("keydown", (e) => {
-    const p = viewer.player;
-    if (!p?.hasAudio || (e.key !== "[" && e.key !== "]" && e.key !== "{" && e.key !== "}")) return;
-    const step = (e.shiftKey ? 0.1 : 0.01) * (e.key === "]" || e.key === "}" ? 1 : -1);
-    p.soundtrackOffset = Math.round((p.soundtrackOffset + step) * 1000) / 1000;
-    showInfo();
-});
 // start view (optional): target=x,y,z and cam=x,y,z in the clip's own coordinates (cam sets distance and angles),
 // zoom=<factor on the framed distance>, yaw=<deg>, pitch=<deg>, spin=0 stops the idle auto-rotate,
 // fov=<vertical deg> (default 50), or focal=<px>: the fov follows the canvas so that a pixel of a capture camera with
@@ -177,8 +169,7 @@ function showInfo() {
         }
         if (p.hasAudio && soundtrack) {
             const ctx = app.systems.sound.context;
-            lines.push(`audio offset ${p.soundtrackOffset.toFixed(3)} s ([ / ] ±10 ms, shift ±100 ms: larger = sound earlier)`
-                + ` · drift ${Math.round(p.audioDrift * 1000)} ms · seeks ${p.audioSeeks}`
+            lines.push(`audio drift ${Math.round(p.audioDrift * 1000)} ms · seeks ${p.audioSeeks}`
                 + ` · output latency ${Math.round(((ctx.baseLatency || 0) + (ctx.outputLatency || 0)) * 1000)} ms · ${ctx.sampleRate} Hz`);
         }
         if (p.sortStats?.ms) {
