@@ -120,7 +120,7 @@ function setBackground(hex) {
 }
 const randomHex = () => Math.floor(Math.random() * 0x1000000).toString(16).padStart(6, "0");
 const bgParam = params.get("bg")?.replace(/^#/, "");
-setBackground(bgParam === "random" ? randomHex() : /^[0-9a-f]{6}$/i.test(bgParam ?? "") ? bgParam : "000000");
+setBackground(bgParam === "random" ? randomHex() : /^[0-9a-f]{6}$/i.test(bgParam ?? "") ? bgParam : "ffffff");
 bgButton.addEventListener("click", () => setBackground(randomHex()));
 
 // ---------------------------------------------------------------- the line; mode "A" / "B" shows one clip over the whole screen
