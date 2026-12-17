@@ -127,8 +127,14 @@ class Viewer:
     def advance(self):
         if self.playing:
             self.pos += SAMPLES
-            if self.t() >= self.app.duration:
-                self.pos = self.app.offset_samples
+            if self.t() >= self.app.duration - 1 / FPS:   # the end: stop on the last frame (play then starts over)
+                self.seek(self.app.duration)
+                self.playing = False
+
+    def play(self, playing):
+        if playing and not self.playing and self.t() >= self.app.duration - 1.5 / FPS:
+            self.seek(0)
+        self.playing = playing
 
     def close(self):
         self.alive = False
@@ -316,7 +322,7 @@ class App:
                         if "cam" in m:
                             v.cam = clean_cam(m["cam"])
                         if "play" in m:
-                            v.playing = bool(m["play"])
+                            v.play(bool(m["play"]))
                         if "seek" in m:
                             v.seek(float(m["seek"]))
                         if "lead" in m:

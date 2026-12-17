@@ -85,7 +85,8 @@ stage.addEventListener("dblclick", resetView);
 
 // ---------------------------------------------------------------- controls
 const send = (m) => { if (ws?.readyState === WebSocket.OPEN) ws.send(JSON.stringify(m)); };
-function setPlaying(p) { playing = p; playButton.textContent = p ? "일시정지" : "재생"; send({ play: p }); }
+let playSentAt = 0;
+function setPlaying(p) { playing = p; playSentAt = performance.now(); playButton.textContent = p ? "일시정지" : "재생"; send({ play: p }); }
 playButton.addEventListener("click", () => setPlaying(!playing));
 scrub.addEventListener("input", () => { scrubbing = true; clockLabel.textContent = `${fmt(+scrub.value)} / ${fmt(duration)}`; });
 scrub.addEventListener("change", () => { send({ seek: Number(scrub.value) }); setTimeout(() => { scrubbing = false; }, 600); });
@@ -215,6 +216,11 @@ function connect() {
                 show(`영상을 받지 못했습니다 (${err.message}).`, "다시 시도");
             }
         } else if (m.type === "state") {
+            // the server stopped the clip at its end (a state sent before the last click is not that)
+            if (m.playing === false && playing && performance.now() - playSentAt > 1000) {
+                playing = false;
+                playButton.textContent = "재생";
+            }
             if (!scrubbing) {
                 scrub.value = String(m.t);
                 clockLabel.textContent = `${fmt(m.t)} / ${fmt(duration)}`;

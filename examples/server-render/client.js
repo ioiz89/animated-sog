@@ -23,11 +23,20 @@ const canvas = $("canvas"), ctx = canvas.getContext("2d"), info = $("info"), sta
 const playButton = $("play"), scrub = $("scrub"), clockLabel = $("clock"), bgButton = $("bg"), soundButton = $("sound");
 
 // ---------------------------------------------------------------- clock
+// the clip stops at its end (Play then starts it over)
 const clock = {
-    playing: true, offset: 0, start: performance.now() / 1000, duration: 1,
-    now() { return this.playing ? (performance.now() / 1000 - this.start + this.offset) % this.duration : this.offset; },
+    playing: true, offset: 0, start: performance.now() / 1000, duration: Infinity, // until the server's info
+    now() {
+        if (!this.playing) return this.offset;
+        const t = performance.now() / 1000 - this.start + this.offset;
+        if (t < this.duration) return t;
+        this.seek(this.duration - 1e-3);
+        this.playing = false;
+        playButton.textContent = "Play";
+        return this.offset;
+    },
     seek(t) { this.offset = t; this.start = performance.now() / 1000; },
-    toggle() { this.seek(this.now()); this.playing = !this.playing; },
+    toggle() { this.seek(!this.playing && this.offset >= this.duration - 0.01 ? 0 : this.now()); this.playing = !this.playing; },
 };
 playButton.addEventListener("click", () => { clock.toggle(); playButton.textContent = clock.playing ? "Pause" : "Play"; dirty = true; });
 scrub.addEventListener("input", () => { clock.seek(Number(scrub.value)); dirty = true; });
@@ -63,7 +72,7 @@ function syncAudio() {
     const d = clock.duration;
     const latency = latencyContext ? (latencyContext.baseLatency || 0) + (latencyContext.outputLatency || 0) : 0;
     const target = ((clock.now() - frameDelay + latency) % d + d) % d + audioOffset;
-    const wrapped = target < lastAudioTarget - 0.5; // the clip looped: start the sound over
+    const wrapped = target < lastAudioTarget - 0.5; // the clip started over: so does the sound
     lastAudioTarget = target;
     if (audio.paused) {
         audio.currentTime = target;
@@ -149,7 +158,7 @@ function tick() {
     request();
     const t = clock.now();
     scrub.value = String(t);
-    clockLabel.textContent = `${t.toFixed(2)} / ${clock.duration.toFixed(2)} s`;
+    clockLabel.textContent = `${t.toFixed(2)} / ${isFinite(clock.duration) ? clock.duration.toFixed(2) : "…"} s`;
     syncAudio();
     requestAnimationFrame(tick);
 }
