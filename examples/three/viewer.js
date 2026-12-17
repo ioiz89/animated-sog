@@ -16,7 +16,7 @@ const canvas = $("canvas");
 const renderer = new THREE.WebGLRenderer({ canvas, antialias: false });
 renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
 renderer.setSize(window.innerWidth, window.innerHeight, false);
-renderer.setClearColor(0x000000, 1);
+renderer.setClearColor(0xffffff, 1);
 const scene = new THREE.Scene();
 const camera = new THREE.PerspectiveCamera(50, window.innerWidth / window.innerHeight, 0.01, 500);
 scene.add(camera);
