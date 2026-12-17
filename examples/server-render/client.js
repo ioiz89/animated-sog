@@ -23,9 +23,10 @@ const canvas = $("canvas"), ctx = canvas.getContext("2d"), info = $("info"), sta
 const playButton = $("play"), scrub = $("scrub"), clockLabel = $("clock"), bgButton = $("bg"), soundButton = $("sound");
 
 // ---------------------------------------------------------------- clock
-// the clip stops at its end (Play then starts it over)
+// the clip stops at its end (Play then starts it over). It starts with the first frame shown: a clock running from the
+// page load started the clip a second or two in
 const clock = {
-    playing: true, offset: 0, start: performance.now() / 1000, duration: Infinity, // until the server's info
+    playing: false, offset: 0, start: performance.now() / 1000, duration: Infinity, // until the server's info
     now() {
         if (!this.playing) return this.offset;
         const t = performance.now() / 1000 - this.start + this.offset;
@@ -47,21 +48,36 @@ scrub.addEventListener("input", () => { clock.seek(Number(scrub.value)); dirty =
 // the sound, so a drift up to MAX_DRIFT is made up by playing up to RATE_STEP faster or slower (pitch kept), and only a
 // larger one seeks. What is heard left the audio
 // graph the output latency ago (an AudioContext made on the click reports it), so the sound is that much ahead.
-// Browsers play sound only after a click: "Enable sound".
+// Browsers play sound only after a click: on the page that opened this one (same site), or here.
 const MAX_DRIFT = 0.5;
 const RATE_STEP = 0.04;
 const audio = audioSrc ? new Audio(audioSrc) : null;
-let soundOn = false, frameDelay = 0, lastAudioTarget = 0, latencyContext = null;
+let soundOn = false, chosen = false, frameDelay = 0, lastAudioTarget = 0, latencyContext = null;
 const sent = [];   // send times of the requests in flight, oldest first
 if (audio) {
     audio.preload = "auto";
     soundButton.hidden = false;
     soundButton.addEventListener("click", () => {
-        soundOn = !soundOn;
-        soundButton.textContent = soundOn ? "Mute" : "Enable sound";
-        if (soundOn && !latencyContext && typeof AudioContext !== "undefined") latencyContext = new AudioContext();
-        if (!soundOn) audio.pause();
+        chosen = true; // the button was used: leave the sound as it was set
+        setSound(!soundOn);
     });
+    // sound from the start where the browser allows it, else from the first click, touch or key here
+    const GESTURES = ["pointerdown", "pointerup", "touchend", "keydown", "click"];
+    const tryStart = (e) => {
+        if (chosen || e?.target === soundButton) return;
+        audio.play().then(() => {
+            for (const g of GESTURES) window.removeEventListener(g, tryStart, true);
+            if (!chosen) setSound(true);
+        }, () => {});
+    };
+    for (const g of GESTURES) window.addEventListener(g, tryStart, true);
+    tryStart();
+}
+function setSound(on) {
+    soundOn = on;
+    soundButton.textContent = on ? "Mute" : "Enable sound";
+    if (on && !latencyContext && typeof AudioContext !== "undefined") latencyContext = new AudioContext();
+    if (!on) audio.pause();
 }
 function syncAudio() {
     if (!audio || !soundOn) return;
@@ -142,6 +158,7 @@ function resize() {
 }
 window.addEventListener("resize", resize);
 
+let started = false; // the first frame is shown
 let ws, inFlight = 0, last = { ms: 0, splats: 0 }, frames = 0, fps = 0, fpsSince = performance.now();
 function request() {
     if (!ws || ws.readyState !== WebSocket.OPEN || inFlight >= MAX_IN_FLIGHT) return;
@@ -171,6 +188,11 @@ function connect() {
             const bitmap = await createImageBitmap(e.data);
             ctx.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
             bitmap.close();
+            if (!started) {
+                started = true;
+                clock.seek(0);
+                clock.playing = true;
+            }
             return;
         }
         const m = JSON.parse(e.data);
