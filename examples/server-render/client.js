@@ -210,6 +210,6 @@ function connect() {
 }
 
 window.serverViewer = { clock, audio, get frameDelay() { return frameDelay; }, get latencyContext() { return latencyContext; } };
-setBackground(bgParam === "random" ? randomHex() : /^[0-9a-f]{6}$/i.test(bgParam ?? "") ? bgParam : "000000");
+setBackground(bgParam === "random" ? randomHex() : /^[0-9a-f]{6}$/i.test(bgParam ?? "") ? bgParam : "ffffff");
 connect();
 tick();

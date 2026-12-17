@@ -107,7 +107,7 @@ class Viewer:
         y = math.radians(app.yaw)
         self.cam = dict(eye=[c[0] + 3.3 * r * math.sin(y), c[1] + 0.4, c[2] + 3.3 * r * math.cos(y)],
                         target=list(c), up=[0, 1, 0], fov=40.0)
-        self.bg = [0.0, 0.0, 0.0]
+        self.bg = [1.0, 1.0, 1.0]
         self.pos = app.offset_samples       # song sample at the frame shown; model time = pos / RATE - offset
         self.playing = True
         self.lead = 0                       # audio samples sent ahead of the picture (see "lead")
