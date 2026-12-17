@@ -47,7 +47,8 @@ const clock = {
     },
 };
 let range = null; // the clips' active range (both files), once they are open
-const clipTime = () => range ? range.start + Math.max(0, clock.now()) : clock.now();
+// 0 while the files load: a clock running meanwhile showed a frame seconds in, then jumped back to the start and held
+const clipTime = () => range ? range.start + Math.max(0, clock.now()) : 0;
 const ended = () => clock.now() >= range.length - 0.01;
 
 // the part of the timeline the clips are active in (format.md 5): a file cut from a longer take (e.g. frames 500-620 of

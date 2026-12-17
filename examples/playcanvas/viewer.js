@@ -79,7 +79,8 @@ const clock = {
     },
 };
 let range = null; // the clips' active range, once the file is open
-const clipTime = () => range ? range.start + Math.max(0, clock.now()) : clock.now();
+// 0 while the file loads: a clock running meanwhile showed a frame seconds in, then jumped back to the start and held
+const clipTime = () => range ? range.start + Math.max(0, clock.now()) : 0;
 // the clip at its end; the clock too (it runs ahead of the player while that buffers, and starts over first on Play)
 const ended = (p) => p.time >= range.start + range.length - 0.01 && clock.now() >= range.length - 0.01;
 
@@ -263,13 +264,35 @@ try {
     if (params.has("pitch")) orbit.pitch += Number(params.get("pitch"));
     if (maxZoom > 0) orbit.minDistance = orbit.distance / maxZoom;
     if (player.hasAudio) {
+        const ctx = app.systems.sound.context;
+        let chosen = false; // the button was used: leave the sound as it was set
+        const setSound = (on) => {
+            player.volume = on ? soundVolume : 0;
+            soundButton.textContent = on ? "Mute" : "Enable sound";
+        };
         soundButton.hidden = false;
         soundButton.addEventListener("click", async () => {
+            chosen = true;
             const unmute = player.volume === 0;
-            if (unmute) await app.systems.sound.context.resume();
-            player.volume = unmute ? soundVolume : 0;
-            soundButton.textContent = unmute ? "Mute" : "Enable sound";
+            if (unmute) await ctx.resume();
+            setSound(unmute);
         });
+        // sound from the start: browsers allow it after a click on the page that opened this one (same site), else
+        // it starts at the first click, touch or key here
+        const GESTURES = ["pointerdown", "pointerup", "touchend", "keydown", "click"];
+        const tryStart = (e) => {
+            if (e?.target !== soundButton) ctx.resume();
+        };
+        const started = () => {
+            if (ctx.state !== "running") return;
+            for (const g of GESTURES) window.removeEventListener(g, tryStart, true);
+            ctx.removeEventListener("statechange", started);
+            if (!chosen) setSound(true);
+        };
+        for (const g of GESTURES) window.addEventListener(g, tryStart, true);
+        ctx.addEventListener("statechange", started);
+        tryStart();
+        started();
     }
     if (player.audioError) console.error("soundtrack:", player.audioError);
     loader.hidden = true;
