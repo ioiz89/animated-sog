@@ -67,8 +67,10 @@ const PIXEL_FORMATS = {
 /**
  * @typedef {object} AsogPlayerOptions
  * @property {() => number} [getTime] - the clock in seconds; the clip plays at getTime() modulo its
- *   duration. Default performance.now() / 1000. A clock shared between viewers (server time) shows
+ *   duration (option loop). Default performance.now() / 1000. A clock shared between viewers (server time) shows
  *   everyone the same frame.
+ * @property {boolean} [loop] - false: the clip stops at its end instead of starting over - a getTime() past the
+ *   duration holds the last frame (and the soundtrack pauses), one before it plays from there (default true)
  * @property {boolean} [audio] - play the soundtrack, if the file has one (default true). Browsers start
  *   audio only after a user gesture: resume app.systems.sound.context (or app.soundManager) on one.
  * @property {number} [volume] - soundtrack volume (default 1)
@@ -149,7 +151,7 @@ export class AsogPlayer {
         this.options = {
             getTime: () => performance.now() / 1000,
             audio: true, volume: 1, positional: true, refDistance: 3, maxDistance: 30, name: "asog",
-            lookahead: 4, preroll: 0.5,
+            lookahead: 4, preroll: 0.5, loop: true,
             ...options,
         };
         /** @type {pc.Entity | null} the clip's entity (child of the parent passed to load) */
@@ -980,7 +982,9 @@ export class AsogPlayer {
     _clock() {
         if (this._holdAt !== null) return this._holdAt;
         const d = this.duration;
-        return (((this.options.getTime() - this._held) % d) + d) % d;
+        const t = this.options.getTime() - this._held;
+        if (!this.options.loop && t >= d) return d - 1e-3; // the last frame
+        return ((t % d) + d) % d;
     }
 
     _update() {

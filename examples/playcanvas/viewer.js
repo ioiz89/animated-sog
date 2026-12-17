@@ -10,7 +10,7 @@ const soundVolume = params.has("volume") ? Number(params.get("volume")) : 1;
 const lookahead = params.has("lookahead") ? Number(params.get("lookahead")) : undefined;
 // upgrade=<url>: a v2 file of the same clip with more splats, fetched in the background, kept in the browser and
 // swapped in segment by segment (AsogPlayer option upgrade); the clip starts at src's quality. cache=1: src itself is
-// kept in the browser, so later loops and visits play it without the network
+// kept in the browser, so later plays and visits play it without the network
 const upgrade = params.get("upgrade") ?? (params.get("cache") === "1" ? src : undefined);
 // audio=<url of a sound file>&audioOffset=<seconds into it at clip time 0>: a soundtrack kept in sync with the clip
 const soundtrack = params.get("audio") ?? undefined;
@@ -79,10 +79,12 @@ const clock = {
     },
 };
 let range = null; // the clips' active range, once the file is open
-const clipTime = () => range ? range.start + (((clock.now() % range.length) + range.length) % range.length) : clock.now();
+const clipTime = () => range ? range.start + Math.max(0, clock.now()) : clock.now();
+// the clip at its end; the clock too (it runs ahead of the player while that buffers, and starts over first on Play)
+const ended = (p) => p.time >= range.start + range.length - 0.01 && clock.now() >= range.length - 0.01;
 
 // the part of the timeline the clips are active in (format.md 5): a file cut from a longer take (e.g. frames 500-620 of
-// it) is empty before that, so the clock plays and loops only this range. The whole timeline for most files.
+// it) is empty before that, so the clock plays only this range, and stops at its end. The whole timeline for most files.
 function activeRange(players) {
     let start = Infinity, end = -Infinity;
     for (const p of players) {
@@ -141,7 +143,7 @@ function updateCamera(dt) {
 const fmt = (t) => t.toFixed(2);
 let scrubbing = false;
 playButton.addEventListener("click", () => {
-    const t = clock.now();
+    const t = !clock.playing && viewer.player && ended(viewer.player) ? 0 : clock.now(); // Play at the end: from the start
     clock.playing = !clock.playing;
     clock.set(t);
     playButton.textContent = clock.playing ? "Pause" : "Play";
@@ -201,6 +203,12 @@ app.on("update", (dt) => {
     }
     const p = viewer.player;
     if (p?.stats) {
+        if (clock.playing && ended(p)) {
+            // the end: stop there (the player holds the last frame) rather than start over
+            clock.set(clock.now());
+            clock.playing = false;
+            playButton.textContent = "Play";
+        }
         if (!scrubbing) scrub.value = String(p.time);
         clockLabel.textContent = `${fmt(p.time)} / ${fmt(range.start + range.length)} s`;
     }
@@ -213,6 +221,7 @@ loader.hidden = false; // hidden in the page, so a cached older script or an ear
 try {
     const player = await AsogPlayer.load(app, src, app.root, {
         getTime: clipTime,
+        loop: false,
         volume: 0, // muted until "Enable sound"
         ...(lookahead > 0 ? { lookahead } : {}),
         ...(params.has("layers") ? { maxLayers: Number(params.get("layers")) } : {}), // layered files: 1 = the base only

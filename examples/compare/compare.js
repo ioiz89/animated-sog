@@ -13,7 +13,7 @@ const soundVolume = params.has("volume") ? Number(params.get("volume")) : 1;
 const soundtrack = params.get("audio"); // audio=<url>&audioOffset=<s>: a soundtrack in sync with the clips (played by B)
 const soundtrackOffset = Number(params.get("audioOffset") ?? 0);
 const listSrc = params.get("list"); // JSON [{ label, src, note? }]: two menus to pick A and B
-// cache=1: each v2 clip keeps its segments in the browser as they stream (as the viewer's cache=1), so a second loop
+// cache=1: each v2 clip keeps its segments in the browser as they stream (as the viewer's cache=1), so a second play
 // or visit plays from storage when the network cannot feed both clips; lookahead=<s> as in the viewer
 const cache = params.get("cache") === "1";
 const lookahead = params.has("lookahead") ? Number(params.get("lookahead")) : undefined;
@@ -47,10 +47,11 @@ const clock = {
     },
 };
 let range = null; // the clips' active range (both files), once they are open
-const clipTime = () => range ? range.start + (((clock.now() % range.length) + range.length) % range.length) : clock.now();
+const clipTime = () => range ? range.start + Math.max(0, clock.now()) : clock.now();
+const ended = () => clock.now() >= range.length - 0.01;
 
 // the part of the timeline the clips are active in (format.md 5): a file cut from a longer take (e.g. frames 500-620 of
-// it) is empty before that, so the clock plays and loops only this range. The whole timeline for most files.
+// it) is empty before that, so the clock plays only this range and stops at its end. The whole timeline for most files.
 function activeRange(players) {
     let start = Infinity, end = -Infinity;
     for (const p of players) {
@@ -120,7 +121,7 @@ function setBackground(hex) {
 }
 const randomHex = () => Math.floor(Math.random() * 0x1000000).toString(16).padStart(6, "0");
 const bgParam = params.get("bg")?.replace(/^#/, "");
-setBackground(bgParam === "random" ? randomHex() : /^[0-9a-f]{6}$/i.test(bgParam ?? "") ? bgParam : "000000");
+setBackground(bgParam === "random" ? randomHex() : /^[0-9a-f]{6}$/i.test(bgParam ?? "") ? bgParam : "ffffff");
 bgButton.addEventListener("click", () => setBackground(randomHex()));
 
 // ---------------------------------------------------------------- the line; mode "A" / "B" shows one clip over the whole screen
@@ -208,7 +209,7 @@ touch.addEventListener("wheel", (e) => {
 const fmt = (t) => t.toFixed(2);
 let scrubbing = false;
 playButton.addEventListener("click", () => {
-    const t = clock.now();
+    const t = !clock.playing && range && ended() ? 0 : clock.now(); // Play at the end: from the start
     clock.playing = !clock.playing;
     clock.set(t);
     playButton.textContent = clock.playing ? "Pause" : "Play";
@@ -250,6 +251,12 @@ B.app.on("update", () => {
     if (holdFrom !== null) {
         if (waiting && clock.playing) clock.set(holdFrom);
         else holdFrom = null;
+    }
+    if (clock.playing && ended()) {
+        // the end: stop there (the players hold the last frame) rather than start over
+        clock.set(range.length);
+        clock.playing = false;
+        playButton.textContent = "Play";
     }
     if (!scrubbing) scrub.value = String(p.time);
     clockLabel.textContent = `${fmt(p.time)} / ${fmt(range.start + range.length)} s`;
@@ -301,6 +308,7 @@ const showProgress = () => {
 try {
     const load = (app, src, i) => AsogPlayer.load(app, src, app.root, {
         getTime: clipTime,
+        loop: false,
         ...(cache ? { upgrade: src } : {}),
         ...(lookahead > 0 ? { lookahead } : {}),
         ...(soundtrack && i === 1 ? { soundtrack, soundtrackOffset, positional: false } : {}),
