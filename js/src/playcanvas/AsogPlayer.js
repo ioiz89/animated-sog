@@ -56,6 +56,9 @@ const REBUFFER_SECONDS = 3;
 // base is waited for. Every base segment within lookahead loads before any refinement, and a refinement still
 // loading gives way when a base segment is missing within the rebuffer window.
 const LAYER_RANK = 1e6;
+// ... except at the start: the first frame also waits up to this long for the refinements of its moment (they load
+// right after its base), so it does not open on the base and sharpen twice within a second
+const FIRST_REFINE_WAIT_MS = 1500;
 
 const PIXEL_FORMATS = {
     rgba8: pc.PIXELFORMAT_RGBA8,
@@ -223,6 +226,7 @@ export class AsogPlayer {
         this._modelInv = new pc.Mat4();
         this._onUpdate = this._update.bind(this);
         this._firstFrame = null;  // v2: { resolve, reject } until the segments of the current time are ready
+        this._baseReadyAt = null; // v2: when the base of the first frame was in (performance.now())
         this._onPartProgress = (part, progress) => {}; // v2: load progress of the first frame's segments
         this._onPartDone = (part) => {};
         /** @type {{ file: any, manifest: any, source: string, own: boolean, shTex: pc.Texture, clipTex: pc.Texture, store: import("../core/store.js").SegmentStore, prefix: string, stored: Set<number>, retryAt: number[], reader: any, full: boolean } | null} */
@@ -384,7 +388,8 @@ export class AsogPlayer {
             const position = this._seq?.position ?? Infinity;
             for (const part of this._parts) {
                 if (part.state !== "idle" || now < part.retryAt || !this._wanted(part, t)) continue;
-                const until = timeUntilSegment(part.seg, t, this.duration) + part.layer * LAYER_RANK;
+                const now0 = timeUntilSegment(part.seg, t, this.duration);
+                const until = now0 + part.layer * (this._firstFrame && now0 === 0 ? 1e-3 : LAYER_RANK);
                 if (until < best) {
                     best = until;
                     next = part;
@@ -435,9 +440,15 @@ export class AsogPlayer {
     }
 
     _checkFirstFrame(t) {
-        if (this._firstFrame && this._parts.every((p) => p.layer > 0 || p.state === "ready" || timeUntilSegment(p.seg, t, this.duration) > 0)) {
-            this._firstFrame.resolve();
+        if (!this._firstFrame) return;
+        const ready = (layers) => this._parts.every((p) => !layers(p.layer) || p.state === "ready" || !this._wanted(p, t)
+            || timeUntilSegment(p.seg, t, this.duration) > 0);
+        if (!ready((l) => l === 0)) return;
+        if (this._baseReadyAt === null) {
+            this._baseReadyAt = performance.now();
+            setTimeout(() => this._checkFirstFrame(this._clock()), FIRST_REFINE_WAIT_MS);
         }
+        if (ready(() => true) || performance.now() - this._baseReadyAt >= FIRST_REFINE_WAIT_MS) this._firstFrame.resolve();
     }
 
     _wanted(part, t) {
