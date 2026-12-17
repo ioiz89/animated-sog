@@ -166,6 +166,8 @@ function showInfo() {
                 + `${(p.stats.firstFrameBytes / 1e6).toFixed(1)} MB · holding ${r.segments.length} (${r.splats.toLocaleString("en")} splats)`
                 + `${r.loading.length ? ` · loading ${r.loading.join(", ")}` : ""}${p.buffering ? " · buffering" : ""}`
                 + `${p.streamError ? ` · ${p.streamError.message}` : ""}`);
+            const layers = p.layersShown;
+            if (layers.length > 1) lines.push(`layers on screen ${layers.map((on) => (on ? "■" : "□")).join("")} (base first, then refinements)`);
         }
         if (p.hasAudio && soundtrack) {
             const ctx = app.systems.sound.context;
@@ -213,6 +215,7 @@ try {
         getTime: clipTime,
         volume: 0, // muted until "Enable sound"
         ...(lookahead > 0 ? { lookahead } : {}),
+        ...(params.has("layers") ? { maxLayers: Number(params.get("layers")) } : {}), // layered files: 1 = the base only
         // WebGL: sorter=engine sorts as before the player's own sort worker (AsogPlayer option sorter), to compare
         ...(params.has("sorter") ? { sorter: params.get("sorter") } : {}),
         ...(params.has("sortLead") ? { sortLead: Number(params.get("sortLead")) } : {}),

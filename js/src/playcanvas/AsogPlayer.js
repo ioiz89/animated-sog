@@ -52,6 +52,10 @@ const UPGRADE_WAIT_MS = 200; // upgrade: how often the fetcher looks again while
 // in (at most 3/4 of lookahead): resuming as soon as the current one arrived held again at the next, many short
 // stops that chop the soundtrack
 const REBUFFER_SECONDS = 3;
+// Layered files (a manifest clip's "layer": 0 the base, 1.. refinements of the same moment, drawn on top): only the
+// base is waited for. Every base segment within lookahead loads before any refinement, and a refinement still
+// loading gives way when a base segment is missing within the rebuffer window.
+const LAYER_RANK = 1e6;
 
 const PIXEL_FORMATS = {
     rgba8: pc.PIXELFORMAT_RGBA8,
@@ -76,6 +80,7 @@ const PIXEL_FORMATS = {
  *   the first frame needs (v2)
  * @property {string} [name] - asset name (default "asog")
  * @property {number} [lookahead] - v2: load the segments that start within this many seconds (default 4)
+ * @property {number} [maxLayers] - layered files: load only this many layers (1: the base only), to see what each adds
  * @property {number} [preroll] - v2: add a segment to the scene this many seconds before it starts (default 0.5)
  * @property {"clip" | "engine"} [sorter] - WebGL: "clip" (default): the engine's CPU sorter sorts with a worker of the
  *   player's (sort-worker.js) that evaluates the moving splats itself at the clip time of each sort job, one job after
@@ -302,12 +307,12 @@ export class AsogPlayer {
         const signal = this._abort.signal;
         this.ranges = file.reader.ranges;
         if (!this.ranges) this._seq = file.reader;
-        this._parts = manifest.segments.map((seg, k) => this._newPart(k, seg));
+        this._parts = manifest.segments.map((seg, k) => this._newPart(k, seg, manifest.clips?.[seg.clips?.[0]]?.layer ?? 0));
         // the clock waits where the load started: a running clock would pass the segments while they download (on a
         // slow network for ever, else the first ones play late with the next still missing)
         this._holdAt = this._clock();
         const t = this._holdAt;
-        const first = this._parts.filter((p) => timeUntilSegment(p.seg, t, this.duration) === 0);
+        const first = this._parts.filter((p) => p.layer === 0 && timeUntilSegment(p.seg, t, this.duration) === 0);
         const sharedEnd = header.payloadOffset + Math.min(...manifest.segments.map((s) => s.byteOffset));
         const firstBytes = sharedEnd + first.reduce((sum, p) => sum + p.seg.byteLength, 0);
         let doneBytes = 0;
@@ -377,7 +382,7 @@ export class AsogPlayer {
             const position = this._seq?.position ?? Infinity;
             for (const part of this._parts) {
                 if (part.state !== "idle" || now < part.retryAt || !this._wanted(part, t)) continue;
-                const until = timeUntilSegment(part.seg, t, this.duration);
+                const until = timeUntilSegment(part.seg, t, this.duration) + part.layer * LAYER_RANK;
                 if (until < best) {
                     best = until;
                     next = part;
@@ -412,6 +417,10 @@ export class AsogPlayer {
             } catch (e) {
                 this._discardBuild(next);
                 if (this._destroyed) return;
+                if (next.yielded) {
+                    next.yielded = false; // gave way to a base segment: idle again, loads when its turn comes
+                    continue;
+                }
                 if (this._wanted(next, this._clock())) {
                     // still needed: a real failure, not a load cancelled by a seek
                     this.streamError = e;
@@ -424,12 +433,13 @@ export class AsogPlayer {
     }
 
     _checkFirstFrame(t) {
-        if (this._firstFrame && this._parts.every((p) => p.state === "ready" || timeUntilSegment(p.seg, t, this.duration) > 0)) {
+        if (this._firstFrame && this._parts.every((p) => p.layer > 0 || p.state === "ready" || timeUntilSegment(p.seg, t, this.duration) > 0)) {
             this._firstFrame.resolve();
         }
     }
 
     _wanted(part, t) {
+        if (part.layer >= (this.options.maxLayers ?? Infinity)) return false;
         return timeUntilSegment(part.seg, t, this.duration) <= this.options.lookahead;
     }
 
@@ -505,9 +515,9 @@ export class AsogPlayer {
      * @param {Part["seg"]} seg
      * @returns {Part}
      */
-    _newPart(index, seg) {
+    _newPart(index, seg, layer = 0) {
         return {
-            index, seg, state: "idle", retryAt: 0, entity: null, asset: null, sog: null, textures: [], reader: null,
+            index, seg, layer, yielded: false, state: "idle", retryAt: 0, entity: null, asset: null, sog: null, textures: [], reader: null,
             bounds: null, moving: false, sortId: 0, sortBusy: false, sortTime: NaN, spare: null, motionId: 0,
             hq: false, replacement: null, sorted: false,
         };
@@ -634,7 +644,7 @@ export class AsogPlayer {
                 await new Promise((resolve) => setTimeout(resolve, UPGRADE_WAIT_MS));
                 continue;
             }
-            const next = this._newPart(part.index, part.seg);
+            const next = this._newPart(part.index, part.seg, part.layer);
             part.replacement = next;
             try {
                 await this._loadStored(next);
@@ -829,6 +839,17 @@ export class AsogPlayer {
         for (const t of textures) t.destroy();
     }
 
+    /**
+     * Layered files: for each layer, whether every segment of it at the current time is in the scene (one entry
+     * for a file without layers).
+     * @returns {boolean[]}
+     */
+    get layersShown() {
+        const now = this._parts.filter((p) => timeUntilSegment(p.seg, this.time, this.duration) === 0);
+        const n = Math.max(0, ...this._parts.map((p) => p.layer)) + 1;
+        return Array.from({ length: n }, (_, l) => now.filter((p) => p.layer === l).every((p) => p.state === "ready"));
+    }
+
     /** v2: the segments in memory now (decoded, with their textures), and their splats */
     get resident() {
         const ready = this._parts.filter((p) => p.state === "ready");
@@ -974,9 +995,17 @@ export class AsogPlayer {
         this._lastWall = wall;
         this.time = this._clock();
         if (this.segmented) {
-            const missing = (ahead) => this._parts.some((p) => p.state !== "ready" && timeUntilSegment(p.seg, this.time, this.duration) <= ahead);
+            const missing = (ahead) => this._parts.some((p) => p.layer === 0 && p.state !== "ready" && timeUntilSegment(p.seg, this.time, this.duration) <= ahead);
             if (missing(0)) this._rebuffering = true;
             else if (this._rebuffering && !missing(Math.min(REBUFFER_SECONDS, this.options.lookahead * 0.75))) this._rebuffering = false;
+            if (missing(Math.min(REBUFFER_SECONDS, this.options.lookahead * 0.75))) {
+                for (const p of this._parts) {
+                    if (p.layer > 0 && p.state === "loading" && p.reader && !p.yielded) {
+                        p.yielded = true;
+                        p.reader.cancel();
+                    }
+                }
+            }
         }
         this.buffering = this.segmented && this._rebuffering;
         if (this.buffering && running) {
