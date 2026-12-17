@@ -3,6 +3,8 @@
 // the camera and time of the moment it is sent.
 const params = new URLSearchParams(location.search);
 const wsUrl = params.get("ws") ?? `${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/render/ws`;
+// the render server runs only while someone watches: with no server, the page asks wake.py to start it
+const wakeUrl = params.has("ws") ? null : `${location.origin}/render/wake`;
 const renderScale = Number(params.get("scale") ?? 1);
 const quality = Number(params.get("quality") ?? 90);
 const spin = params.get("spin") === "1";
@@ -235,7 +237,10 @@ function connect() {
         inFlight = 0;
         sent.length = 0;
         status.hidden = false;
-        status.textContent = "Disconnected - retrying…";
+        if (!wakeUrl) status.textContent = "Disconnected - retrying…";
+        else fetch(wakeUrl, { method: "POST" }).then((r) => r.json()).then(({ state }) => {
+            status.textContent = state === "running" ? "Disconnected - retrying…" : "서버를 켜는 중입니다 (약 1분)…";
+        }, () => (status.textContent = "Disconnected - retrying…"));
         setTimeout(connect, 2000);
     };
 }
