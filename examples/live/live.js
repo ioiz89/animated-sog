@@ -157,7 +157,19 @@ async function playStream(path) {
         else if ("playoutDelayHint" in e.receiver) e.receiver.playoutDelayHint = 0;
         stream.addTrack(e.track);
         if (video.srcObject !== stream) video.srcObject = stream;
-        video.play().catch(() => {});
+        // with sound where the browser allows it (after a click on the same-site page that opened this one), else
+        // muted until the first click, touch or key here
+        video.play().catch(() => {
+            video.muted = true;
+            video.play().catch(() => {});
+            const GESTURES = ["pointerdown", "touchend", "keydown", "click"];
+            const unmute = () => {
+                for (const g of GESTURES) window.removeEventListener(g, unmute, true);
+                video.muted = false;
+                video.play().catch(() => {});
+            };
+            for (const g of GESTURES) window.addEventListener(g, unmute, true);
+        });
     };
     pc.onconnectionstatechange = () => {
         if (pc?.connectionState === "failed") show("영상 연결이 끊겼습니다.", "다시 연결");
@@ -242,5 +254,6 @@ startButton.addEventListener("click", () => {
     ws?.close();
     connect();
 });
+connect(); // no button to press first: the button is only for trying again
 window.live = { orbit, get pc() { return pc; }, get ws() { return ws; } };
 tick();
